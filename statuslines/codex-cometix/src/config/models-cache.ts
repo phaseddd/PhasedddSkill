@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ModelPriceRate } from "../protocol/types.js";
+import type { ModelPriceRate, TokenUsage } from "../protocol/types.js";
 
 /**
  * Local Codex model metadata reader (`$CODEX_HOME/models_cache.json` or `~/.codex/models_cache.json`)
@@ -37,15 +37,31 @@ function isNonNegNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+export function isModelPriceRate(value: unknown): value is ModelPriceRate {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const rate = value as Partial<ModelPriceRate>;
+  return isNonNegNum(rate.inputPerMillion) && isNonNegNum(rate.cachedInputPerMillion) && isNonNegNum(rate.outputPerMillion);
+}
+
+export function estimateTokenCostUsd(
+  usage: TokenUsage | null | undefined,
+  rate: ModelPriceRate | null | undefined,
+): number | null {
+  if (!usage || !isModelPriceRate(rate)) return null;
+  const tokens = (value: unknown) => isNonNegNum(value) ? value : 0;
+  const input = (tokens(usage.other_input_tokens) + tokens(usage.cache_write_input_tokens)) / 1e6;
+  const cached = tokens(usage.cache_read_input_tokens) / 1e6;
+  const output = tokens(usage.output_tokens) / 1e6;
+  if (input === 0 && cached === 0 && output === 0) return null;
+  const usd = input * rate.inputPerMillion + cached * rate.cachedInputPerMillion + output * rate.outputPerMillion;
+  return Number.isFinite(usd) ? usd : null;
+}
+
 function extractPriceRate(raw: unknown): ModelPriceRate | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
 
-  if (
-    isNonNegNum(obj.inputPerMillion) &&
-    isNonNegNum(obj.cachedInputPerMillion) &&
-    isNonNegNum(obj.outputPerMillion)
-  ) {
+  if (isModelPriceRate(obj)) {
     return {
       inputPerMillion: obj.inputPerMillion,
       cachedInputPerMillion: obj.cachedInputPerMillion,
@@ -107,6 +123,26 @@ export function getCodexModelsCachePath(): string {
 
 export function getExternalPricesPath(): string {
   return process.env.CODEX_COMETIX_PRICES || join(codexHomeDir(), "cometix-prices.json");
+}
+
+function matchPrice(
+  modelId: string | undefined,
+  displayName: string | undefined,
+  prices: Record<string, ModelPriceRate>,
+): ModelPriceRate | null {
+  const id = typeof modelId === "string" ? normalizeModelKey(modelId) : "";
+  const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
+  let best: ModelPriceRate | null = null;
+  let bestLength = 0;
+  let bestRank = 0;
+  for (const [key, rate] of Object.entries(prices)) {
+    const rank = id === key ? 4 : id.startsWith(key) ? 3 : id.includes(key) ? 2 : name.includes(key) ? 1 : 0;
+    if (rank === 0 || key.length < bestLength || (key.length === bestLength && rank <= bestRank)) continue;
+    best = rate;
+    bestLength = key.length;
+    bestRank = rank;
+  }
+  return best;
 }
 
 export class LocalModelsRegistry {
@@ -180,7 +216,7 @@ export class LocalModelsRegistry {
       // Commit cache version ONLY after read + parse succeed so transient errors retry.
       this.modelsCacheVer = ver;
     } catch {
-      // Never block or throw on transient read errors or corrupt local cache.
+      // Keep the last usable cache and retry this version on the next read.
     }
   }
 
@@ -221,8 +257,26 @@ export class LocalModelsRegistry {
 
   resolveModelMetadata(modelId?: string, displayName?: string): CachedModelMetadata | null {
     this.refreshModelsCache();
+    return this.findModelMetadata(modelId, displayName);
+  }
+
+  /** Resolve metadata and, when needed, pricing against the same model cache read. */
+  resolveForRender(
+    modelId?: string,
+    displayName?: string,
+    pricing?: { overrides: Record<string, ModelPriceRate>; nowMs: number },
+  ): { model: CachedModelMetadata | null; price: ModelPriceRate | null } {
+    if (!modelId && !displayName) return { model: null, price: null };
+    this.refreshModelsCache();
+    const model = this.findModelMetadata(modelId, displayName);
+    const price = pricing
+      ? matchPrice(modelId, displayName, this.mergedPricingOverrides(pricing.overrides, pricing.nowMs)) : null;
+    return { model, price };
+  }
+
+  private findModelMetadata(modelId?: string, displayName?: string): CachedModelMetadata | null {
     for (const candidate of [modelId, displayName]) {
-      if (!candidate) continue;
+      if (typeof candidate !== "string" || !candidate) continue;
       const exact = this.cachedModels.get(normalizeModelKey(candidate));
       if (exact) return exact;
     }
@@ -234,6 +288,13 @@ export class LocalModelsRegistry {
     nowMs = Date.now(),
   ): Record<string, ModelPriceRate> {
     this.refreshModelsCache();
+    return this.mergedPricingOverrides(userOverrides, nowMs);
+  }
+
+  private mergedPricingOverrides(
+    userOverrides: Record<string, ModelPriceRate> | undefined,
+    nowMs: number,
+  ): Record<string, ModelPriceRate> {
     this.refreshExternalPrices();
     const merged: Record<string, ModelPriceRate> = {};
 
@@ -253,7 +314,7 @@ export class LocalModelsRegistry {
     if (userOverrides) {
       for (const [rawKey, rate] of Object.entries(userOverrides)) {
         const norm = normalizeModelKey(rawKey);
-        if (norm) merged[norm] = rate;
+        if (norm && isModelPriceRate(rate)) merged[norm] = rate;
       }
     }
     return merged;

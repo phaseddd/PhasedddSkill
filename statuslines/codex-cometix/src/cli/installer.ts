@@ -3,13 +3,11 @@ import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ENTRYPOINTS } from "../protocol/types.js";
-import type { RenderVariant } from "../protocol/types.js";
 
 export interface InstallOptions {
   configTomlPath?: string;
   bundlePath: string;
   nodePath?: string;
-  defaultVariant?: RenderVariant;
   removeLegacyPython?: boolean;
   legacyPythonPath?: string;
 }
@@ -306,7 +304,6 @@ function setValue(source: string, path: string[], value: string): string {
     return insertLines(source, last?.end ?? table.end, `${keyString(path.slice(-1))} = ${value}`, newline);
   }
 
-  // Dotted assignments already define their parent tables in TOML.
   const dotted = entries.find((entry) => entry.scope.length < parent.length && isPrefix(parent, entry.path));
   if (dotted) {
     return insertLines(source, dotted.end, `${keyString(path.slice(dotted.scope.length))} = ${value}`, newline);
@@ -337,6 +334,8 @@ export function updateCodexConfigToml(tomlContent: string, options: {
   for (const key of ["url", "bearer_token_env_var", "http_headers", "env_http_headers", "enabled"]) {
     source = removePath(source, [...server, key]);
   }
+  // Omit CODEX_MCP_PROTOCOL_VERSION by default: Codex 0.173.0 auto-probes server/discover under
+  // default mcp_connection_sharing and falls back cleanly to legacy 2025-06-18 when disabled.
   source = setValue(source, [...server, "command"], pathString(options.nodePath));
   return setValue(source, [...server, "args"], `[${pathString(options.bundlePath)}]`);
 }
@@ -397,7 +396,7 @@ export function installStatusline(options: InstallOptions): { configPath: string
   const current = readConfig(configPath);
   const next = updateCodexConfigToml(current, {
     serverName: ENTRYPOINTS.SERVER_NAME,
-    toolName: options.defaultVariant === "whale" ? ENTRYPOINTS.WHALE_TOOL : ENTRYPOINTS.STANDARD_TOOL,
+    toolName: ENTRYPOINTS.TOOL_NAME,
     nodePath: resolveStableNodePath(options.nodePath),
     bundlePath: resolve(options.bundlePath),
     removeLegacyServers: options.removeLegacyPython ? [LEGACY_SERVER] : [],

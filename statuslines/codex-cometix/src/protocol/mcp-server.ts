@@ -1,9 +1,9 @@
 import { createInterface } from "node:readline";
-import { CODEX_LIMITS, ENTRYPOINTS, inspectUiTree } from "./types.js";
-import type { RenderVariant, StatuslineState, UiTree } from "./types.js";
+import { CODEX_LIMITS, ENTRYPOINTS, inspectUiTree, MCP_VERSIONS } from "./types.js";
+import type { StatuslineState, UiTree } from "./types.js";
 
-type Render = (state: StatuslineState, variant: RenderVariant) => UiTree;
-type Reply = { result: object } | { error: { code: number; message: string } };
+type Render = (state: StatuslineState) => UiTree;
+type Reply = { result: object } | { error: { code: number; message: string; data?: object } };
 
 export interface McpServerOptions {
   render: Render;
@@ -13,11 +13,17 @@ export interface McpServerOptions {
 }
 
 const STATE_KEY = "com.openai/codex-statusline-state";
+const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
 const MIME_TYPE = "application/json";
-const PROVIDERS = [
-  { variant: "standard", name: ENTRYPOINTS.STANDARD_TOOL, title: ENTRYPOINTS.STANDARD_TITLE, uri: ENTRYPOINTS.STANDARD_URI },
-  { variant: "whale", name: ENTRYPOINTS.WHALE_TOOL, title: ENTRYPOINTS.WHALE_TITLE, uri: ENTRYPOINTS.WHALE_URI },
-] as const;
+const CAPABILITIES = { tools: {}, resources: {} };
+const RESOURCE = { name: ENTRYPOINTS.TOOL_NAME, title: ENTRYPOINTS.TOOL_TITLE, uri: ENTRYPOINTS.RESOURCE_URI, mimeType: MIME_TYPE };
+const TOOL = {
+  name: ENTRYPOINTS.TOOL_NAME,
+  title: ENTRYPOINTS.TOOL_TITLE,
+  inputSchema: { type: "object", properties: {} },
+  _meta: { "openai/ui": { entrypoints: [{ type: "statusline", resourceUri: ENTRYPOINTS.RESOURCE_URI }] } },
+};
 
 function record(value: unknown): Record<string, unknown> | undefined {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
@@ -26,18 +32,21 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function error(code: number, message: string): Reply {
-  return { error: { code, message } };
+function error(code: number, message: string, data?: object): Reply {
+  return { error: { code, message, data } };
 }
 
-function uiText(render: Render, state: StatuslineState, variant: RenderVariant): string {
+function uiText(render: Render, state: StatuslineState): string {
   try {
-    const text = JSON.stringify(render(state, variant));
+    const text = JSON.stringify(render(state));
     // Inspect the serialized tree, including the result of any custom toJSON method.
-    if (typeof text === "string" && Buffer.byteLength(text, "utf8") <= CODEX_LIMITS.MAX_JSON_BYTES
-      && inspectUiTree(JSON.parse(text) as UiTree).valid) {
-      return text;
-    }
+    if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > CODEX_LIMITS.MAX_JSON_BYTES) return "null";
+    const tree = JSON.parse(text, (_key, value: unknown) => {
+      // Codex's JSON decoder rejects lone surrogate code units.
+      if (typeof value === "string" && /\p{Cs}/u.test(value)) throw new Error("Invalid Unicode in UI tree");
+      return value;
+    }) as UiTree;
+    if (inspectUiTree(tree).valid) return text;
   } catch {
     // A failed render can recover on the next poll.
   }
@@ -45,44 +54,56 @@ function uiText(render: Render, state: StatuslineState, variant: RenderVariant):
 }
 
 function dispatch(method: string, params: Record<string, unknown>, render: Render, version: string): Reply {
+  const meta = record(params._meta);
+  const requested = meta?.[VERSION_KEY];
+  if (requested !== undefined && typeof requested !== "string") {
+    return error(-32602, "Invalid protocol version");
+  }
+  if (requested !== undefined && requested !== MCP_VERSIONS.MODERN && requested !== MCP_VERSIONS.LEGACY) {
+    return error(-32022, "Unsupported protocol version", { requested, supported: MCP_VERSIONS.SUPPORTED });
+  }
+  const modern = requested === MCP_VERSIONS.MODERN;
+  const serverInfo = { name: ENTRYPOINTS.SERVER_NAME, version };
+  const modernFields = { resultType: "complete", _meta: { [SERVER_INFO_KEY]: serverInfo } };
+  const cacheHints = { ttlMs: 0, cacheScope: "private" };
+  const result = (body: object, cacheable = true): Reply => modern
+    ? { result: { ...body, ...modernFields, ...(cacheable ? cacheHints : {}) } }
+    : { result: body };
+
   switch (method) {
-    case "initialize":
+    case "server/discover":
       return { result: {
-        protocolVersion: "2025-06-18",
-        capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: ENTRYPOINTS.SERVER_NAME, version },
+        supportedVersions: MCP_VERSIONS.SUPPORTED,
+        capabilities: CAPABILITIES,
+        ...modernFields,
+        ...cacheHints,
       } };
+    case "initialize":
+      if (modern) return error(-32601, "Method not found");
+      return { result: { protocolVersion: MCP_VERSIONS.LEGACY, capabilities: CAPABILITIES, serverInfo } };
     case "ping":
-      return { result: {} };
+      return modern ? error(-32601, "Method not found") : { result: {} };
     case "tools/list":
-      return { result: { tools: PROVIDERS.map(({ name, title, uri }) => ({
-        name,
-        title,
-        inputSchema: { type: "object", properties: {} },
-        _meta: { "openai/ui": { entrypoints: [{ type: "statusline", resourceUri: uri }] } },
-      })) } };
-    case "tools/call": {
-      const provider = PROVIDERS.find(({ name }) => name === params.name);
-      if (!provider) return error(-32602, "Unknown tool name");
-      return { result: { content: [{ type: "text", text: `The statusline resource is ${provider.uri}.` }] } };
-    }
+      return result({ tools: [TOOL] });
+    case "tools/call":
+      if (params.name !== TOOL.name) return error(-32602, "Unknown tool name");
+      return result({ content: [{ type: "text", text: `The statusline resource is ${RESOURCE.uri}.` }] }, false);
     case "resources/list":
-      return { result: { resources: PROVIDERS.map(({ name, title, uri }) => ({ name, title, uri, mimeType: MIME_TYPE })) } };
+      return result({ resources: [RESOURCE] });
     case "resources/templates/list":
-      return { result: { resourceTemplates: [] } };
+      return result({ resourceTemplates: [] });
     case "resources/read": {
-      const provider = PROVIDERS.find(({ uri }) => uri === params.uri);
-      if (!provider) return error(-32602, "Unknown resource URI");
-      const state = record(record(params._meta)?.[STATE_KEY]) ?? {};
-      const text = uiText(render, state, provider.variant);
-      return { result: { contents: [{ uri: provider.uri, mimeType: MIME_TYPE, text }] } };
+      if (typeof params.uri !== "string") return error(-32602, "Expected a resource URI");
+      if (params.uri !== RESOURCE.uri) return error(modern ? -32602 : -32002, "Resource not found", { uri: params.uri });
+      const text = uiText(render, record(meta?.[STATE_KEY]) ?? {});
+      return result({ contents: [{ uri: RESOURCE.uri, mimeType: MIME_TYPE, text }] });
     }
     default:
       return error(-32601, "Method not found");
   }
 }
 
-export function handleJsonRpcLine(line: string, render: Render, serverVersion = "1.0.0"): string | null {
+export function handleJsonRpcLine(line: string, render: Render, serverVersion = "2.0.0"): string | null {
   line = line.trim();
   if (!line) return null;
   const reply = (id: string | number | null, body: Reply) => JSON.stringify({ jsonrpc: "2.0", id, ...body });

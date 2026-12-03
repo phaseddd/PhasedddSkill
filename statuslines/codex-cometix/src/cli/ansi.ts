@@ -1,10 +1,11 @@
 import type { Color, UiElement, UiTree } from "../protocol/types.js";
 
 /**
- * Faithful terminal ANSI truecolor renderer mirroring Codex v0.172.0's UiTree layout semantics:
- * - `row(gap: >=10000, wrap: "wrap")` acts as vertical stack
- * - Outer `row(nowrap)` aligns left & right columns side-by-side (right flush to viewport edge!)
- * - Supports `#RRGGBB` fg/bg, named ANSI/semantic colors, bold/italic/underline, and wide CJK glyphs.
+ * Faithful terminal ANSI truecolor renderer mirroring Codex CLI v0.173.0's UiTree layout engine:
+ * - Root row receives the available viewport width; nested rows take at most their preferred width.
+ * - RowProps.justify ("start" | "center" | "end" | "between") aligns each wrapped group independently.
+ * - Zero-height forced group dividers (e.g. gap: 65536 with empty text children) emit 0 rendered rows.
+ * - Supports #RRGGBB fg/bg, named ANSI/semantic colors, bold/italic/underline, links, and wide CJK glyphs.
  */
 
 const ESC = "\x1b[";
@@ -33,27 +34,27 @@ interface Cell {
 }
 
 const SEMANTIC_RGB: Record<string, [number, number, number]> = {
-  primary: [60, 56, 54],
-  surface: [251, 241, 199],
-  accent: [7, 102, 120],
-  black: [40, 40, 40],
-  red: [157, 0, 6],
-  green: [66, 123, 88],
-  yellow: [181, 118, 20],
-  blue: [7, 102, 120],
-  magenta: [143, 63, 113],
-  cyan: [66, 123, 88],
-  white: [235, 219, 178],
-  "status-model": [7, 102, 120],
-  "status-path": [181, 118, 20],
-  "status-branch": [143, 63, 113],
-  "status-state": [175, 58, 3],
-  "status-usage": [121, 116, 14],
-  "status-limit": [7, 102, 120],
-  "status-metadata": [124, 111, 100],
-  "status-mode": [143, 63, 113],
-  "status-thread": [60, 56, 54],
-  "status-progress": [66, 123, 88],
+  primary: [205, 214, 244],
+  surface: [30, 30, 46],
+  accent: [137, 180, 250],
+  black: [30, 30, 46],
+  red: [243, 139, 168],
+  green: [166, 227, 161],
+  yellow: [249, 226, 175],
+  blue: [137, 180, 250],
+  magenta: [203, 166, 247],
+  cyan: [137, 220, 235],
+  white: [205, 214, 244],
+  "status-model": [137, 180, 250],
+  "status-path": [166, 227, 161],
+  "status-branch": [137, 220, 235],
+  "status-state": [249, 226, 175],
+  "status-usage": [203, 166, 247],
+  "status-limit": [250, 179, 135],
+  "status-metadata": [127, 132, 156],
+  "status-mode": [243, 139, 168],
+  "status-thread": [205, 214, 244],
+  "status-progress": [166, 227, 161],
 };
 
 function parseColor(color: Color | null): [number, number, number] | null {
@@ -79,7 +80,8 @@ function charDisplayWidth(ch: string): number {
     (cp >= 0xf900 && cp <= 0xfaff) ||
     (cp >= 0xfe10 && cp <= 0xfe6f) ||
     (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6)
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
   ) {
     return 2;
   }
@@ -108,11 +110,6 @@ function samePaint(a: Paint, b: Paint): boolean {
   );
 }
 
-interface LayoutBox {
-  rows: Cell[][];
-  width: number;
-}
-
 function makeSpaces(count: number, paint: Paint): Cell[] {
   const out: Cell[] = [];
   for (let i = 0; i < count; i++) {
@@ -121,172 +118,237 @@ function makeSpaces(count: number, paint: Paint): Cell[] {
   return out;
 }
 
-function rowWidth(cells: Cell[]): number {
+function cellsWidth(cells: Cell[]): number {
   return cells.reduce((sum, c) => sum + c.width, 0);
 }
 
-function layoutElement(node: UiElement | null, maxWidth: number, paint: Paint): LayoutBox {
-  if (node === null) return { rows: [], width: 0 };
+function measurePreferred(node: UiElement | null): number {
+  if (node === null) return 0;
+  if (typeof node === "string") {
+    let maxW = 0;
+    for (const line of node.split("\n")) {
+      let w = 0;
+      for (const ch of line) {
+        w += charDisplayWidth(ch === "\u00A0" ? " " : ch);
+      }
+      if (w > maxW) maxW = w;
+    }
+    return maxW;
+  }
+  if (node.type === "row") {
+    const kids = node.children.filter((c): c is UiElement => c !== null);
+    if (kids.length === 0) return 0;
+    const gap = node.props.gap;
+    let sum = 0;
+    for (let i = 0; i < kids.length; i++) {
+      if (i > 0) sum += gap;
+      sum += measurePreferred(kids[i]!);
+    }
+    return sum;
+  }
+  let sum = 0;
+  for (const child of node.children) {
+    sum += measurePreferred(child);
+  }
+  return sum;
+}
+
+function layoutNode(
+  node: UiElement | null,
+  availWidth: number,
+  isRoot: boolean,
+  paint: Paint,
+): Cell[][] {
+  if (node === null) return [];
 
   if (typeof node === "string") {
-    const lines = node.split("\n");
-    const rows: Cell[][] = [];
-    let w = 0;
-    for (const line of lines) {
+    if (node.length === 0) return [];
+    return node.split("\n").map((line) => {
       const cells: Cell[] = [];
-      let cw = 0;
       for (const ch of line) {
         const display = ch === "\u00A0" ? " " : ch;
-        const dw = charDisplayWidth(display);
-        cells.push({ ch: display, width: dw, paint });
-        cw += dw;
+        cells.push({ ch: display, width: charDisplayWidth(display), paint });
       }
-      rows.push(cells);
-      if (cw > w) w = cw;
-    }
-    return { rows, width: w };
+      return cells;
+    });
   }
 
   if (node.type === "bold") {
-    return layoutInline(node.children, maxWidth, { ...paint, bold: true });
+    return layoutInline(node.children, availWidth, { ...paint, bold: true });
   }
   if (node.type === "italic") {
-    return layoutInline(node.children, maxWidth, { ...paint, italic: true });
+    return layoutInline(node.children, availWidth, { ...paint, italic: true });
   }
   if (node.type === "underline" || node.type === "link") {
-    return layoutInline(node.children, maxWidth, { ...paint, underline: true });
+    return layoutInline(node.children, availWidth, { ...paint, underline: true });
   }
   if (node.type === "text") {
     const nextPaint: Paint = {
       ...paint,
       fg: node.props?.color ?? paint.fg,
-      bold: node.props?.weight === "bold" ? true : node.props?.weight === "normal" ? false : paint.bold,
+      bold:
+        node.props?.weight === "bold"
+          ? true
+          : node.props?.weight === "normal"
+            ? false
+            : paint.bold,
       italic: node.props?.italic ?? paint.italic,
       underline: node.props?.underline ?? paint.underline,
     };
-    return layoutInline(node.children, maxWidth, nextPaint);
+    return layoutInline(node.children, availWidth, nextPaint);
   }
 
-  // Row node
-  const nextPaint: Paint = {
-    ...paint,
-    bg: node.props.background ?? paint.bg,
-  };
+  // Row node: root receives full viewport width; nested row receives min(avail, preferred).
   const gap = node.props.gap;
   const wrap = node.props.wrap ?? "nowrap";
-  const children = node.children.filter((c): c is UiElement => c !== null);
+  const justify = node.props.justify;
+  const nextPaint: Paint = { ...paint, bg: node.props.background ?? paint.bg };
+  const rawKids = node.children.filter((c): c is UiElement => c !== null);
+  if (rawKids.length === 0) return [];
 
-  // Vertical stack convention: wrap + huge gap (>= 1000) renders each child on its own row
-  if (wrap === "wrap" && gap >= 1000) {
-    const allRows: Cell[][] = [];
-    let w = 0;
-    for (const child of children) {
-      const box = layoutElement(child, maxWidth, nextPaint);
-      for (const r of box.rows) {
-        allRows.push(r);
-        const rw = rowWidth(r);
-        if (rw > w) w = rw;
+  // Codex 0.173.0 groups adjacent bare strings into one item when justify is explicit.
+  const kids: UiElement[] = [];
+  if (justify) {
+    let buf: string[] = [];
+    const flush = () => {
+      if (buf.length > 0) {
+        kids.push({ type: "text", children: buf });
+        buf = [];
+      }
+    };
+    for (const c of rawKids) {
+      if (typeof c === "string") buf.push(c);
+      else {
+        flush();
+        kids.push(c);
       }
     }
-    return { rows: allRows, width: w };
+    flush();
+  } else {
+    kids.push(...rawKids);
   }
 
-  // Two-column flush-right convention matching Codex ui_tree/render.rs layout_band:
-  // Reserve the right column's width first so the left column wraps inside (maxWidth - gap - rightWidth).
-  const isTwoColFlex =
-    wrap === "nowrap" &&
-    children.length === 2 &&
-    typeof children[0] !== "string" &&
-    children[0]!.type === "row" &&
-    children[0]!.props.gap >= 1000;
+  const pref = measurePreferred(node);
+  const boxW = isRoot ? availWidth : Math.min(availWidth, pref);
 
-  if (isTwoColFlex) {
-    const rightBox = layoutElement(children[1]!, maxWidth, nextPaint);
-    const leftBudget = Math.max(16, maxWidth - gap - rightBox.width);
-    const leftBox = layoutElement(children[0]!, leftBudget, nextPaint);
-    const height = Math.max(leftBox.rows.length, rightBox.rows.length);
-    const rightStart = Math.max(leftBox.width + gap, maxWidth - rightBox.width);
-    const outRows: Cell[][] = [];
-    let maxW = 0;
-
-    for (let y = 0; y < height; y++) {
-      const lr = leftBox.rows[y] ?? [];
-      const rr = rightBox.rows[y] ?? [];
-      const lw = rowWidth(lr);
-      const pad = Math.max(gap, rightStart - lw);
-      const combined = [...lr, ...makeSpaces(pad, nextPaint), ...rr];
-      const cw = rowWidth(combined);
-      if (cw > maxW) maxW = cw;
-      outRows.push(combined);
+  const groups: UiElement[][] = [];
+  if (wrap === "wrap") {
+    let cur: UiElement[] = [];
+    let curW = 0;
+    for (const kid of kids) {
+      const kw = measurePreferred(kid);
+      if (cur.length > 0 && curW + gap + kw > boxW) {
+        groups.push(cur);
+        cur = [kid];
+        curW = kw;
+      } else {
+        if (cur.length > 0) curW += gap;
+        cur.push(kid);
+        curW += kw;
+      }
     }
-    return { rows: outRows, width: maxW };
+    if (cur.length > 0) groups.push(cur);
+  } else {
+    groups.push(kids);
   }
 
-  const childBoxes = children.map((c) => layoutElement(c, maxWidth, nextPaint));
-
-  // Standard horizontal row (with optional wrap)
   const outRows: Cell[][] = [];
-  let currentLine: Cell[] = [];
-  let currentW = 0;
-  let maxW = 0;
+  for (const grp of groups) {
+    const rendered = grp.map((k) => layoutNode(k, boxW, false, nextPaint));
+    const maxH = Math.max(0, ...rendered.map((r) => r.length));
+    if (maxH === 0) continue; // Zero-height group (e.g. gap:65536 divider) renders 0 rows.
 
-  for (const box of childBoxes) {
-    if (box.rows.length === 0) continue;
-    const flat = box.rows[0] ?? [];
-    const bw = rowWidth(flat);
+    const widths = rendered.map((r) => Math.max(0, ...r.map(cellsWidth)));
+    const totalKidsW = widths.reduce((sum, w) => sum + w, 0);
+    const totalBaseGap = gap * Math.max(0, grp.length - 1);
+    const spare = Math.max(0, boxW - totalKidsW - totalBaseGap);
 
-    if (wrap === "wrap" && currentW > 0 && currentW + gap + bw > maxWidth) {
-      outRows.push(currentLine);
-      if (currentW > maxW) maxW = currentW;
-      currentLine = [...flat];
-      currentW = bw;
-    } else {
-      if (currentW > 0 && gap > 0) {
-        currentLine.push(...makeSpaces(gap, nextPaint));
-        currentW += gap;
+    let lead = 0;
+    const gaps = Array<number>(Math.max(0, grp.length - 1)).fill(gap);
+    if (justify === "center") {
+      lead = Math.floor(spare / 2);
+    } else if (justify === "end") {
+      lead = spare;
+    } else if (justify === "between" && gaps.length > 0) {
+      let prev = 0;
+      for (let i = 0; i < gaps.length; i++) {
+        const nextCum = Math.round(((i + 1) * spare) / gaps.length);
+        gaps[i] = gaps[i]! + (nextCum - prev);
+        prev = nextCum;
       }
-      currentLine.push(...flat);
-      currentW += bw;
+    }
+
+    for (let y = 0; y < maxH; y++) {
+      const line: Cell[] = [];
+      if (lead > 0) line.push(...makeSpaces(lead, nextPaint));
+      for (let i = 0; i < rendered.length; i++) {
+        if (i > 0 && gaps[i - 1]! > 0) {
+          line.push(...makeSpaces(gaps[i - 1]!, nextPaint));
+        }
+        const rowCells = rendered[i]![y] ?? [];
+        line.push(...rowCells);
+        const padW = widths[i]! - cellsWidth(rowCells);
+        if (padW > 0 && i < rendered.length - 1) {
+          line.push(...makeSpaces(padW, nextPaint));
+        }
+      }
+      outRows.push(line);
     }
   }
-  if (currentLine.length > 0) {
-    outRows.push(currentLine);
-    if (currentW > maxW) maxW = currentW;
-  }
-  return { rows: outRows, width: maxW };
+  return outRows;
 }
 
-function layoutInline(children: Array<UiElement | null>, maxWidth: number, paint: Paint): LayoutBox {
-  const outRows: Cell[][] = [[]];
-  let maxW = 0;
-
-  for (const child of children) {
-    if (child === null) continue;
-    const box = layoutElement(child, maxWidth, paint);
-    for (let i = 0; i < box.rows.length; i++) {
-      if (i > 0) outRows.push([]);
-      const target = outRows[outRows.length - 1]!;
-      target.push(...box.rows[i]!);
-      const w = rowWidth(target);
-      if (w > maxW) maxW = w;
+function layoutInline(children: Array<UiElement | null>, availWidth: number, paint: Paint): Cell[][] {
+  const kids = children.filter((c): c is UiElement => c !== null);
+  if (kids.length === 0) return [];
+  const rows: Cell[][] = [[]];
+  let anyContent = false;
+  for (const child of kids) {
+    const sub = layoutNode(child, availWidth, false, paint);
+    if (sub.length === 0) continue;
+    anyContent = true;
+    for (let i = 0; i < sub.length; i++) {
+      if (i > 0) rows.push([]);
+      rows[rows.length - 1]!.push(...sub[i]!);
     }
   }
-  return { rows: outRows, width: maxW };
+  return anyContent ? rows : [];
+}
+
+export function renderUiTreeToPlainLines(tree: UiTree, width = 112): string[] {
+  if (tree === null) return [];
+  const rows = layoutNode(tree, width, true, DEFAULT_PAINT);
+  return rows.map((cells) => {
+    let out = "";
+    let col = 0;
+    for (const cell of cells) {
+      if (col + cell.width > width) {
+        out += "…";
+        break;
+      }
+      out += cell.ch;
+      col += cell.width;
+    }
+    return out;
+  });
 }
 
 export function renderUiTreeToAnsi(tree: UiTree, width = 112, canvasBg: Color | null = null): string {
   if (tree === null) return "";
   const basePaint: Paint = { ...DEFAULT_PAINT, bg: canvasBg };
-  const box = layoutElement(tree, width, basePaint);
+  const rows = layoutNode(tree, width, true, basePaint);
   const lines: string[] = [];
 
-  for (const cells of box.rows) {
+  for (const cells of rows) {
     let out = "";
     let active: Paint | null = null;
     let col = 0;
 
     for (const cell of cells) {
-      if (col + cell.width > width) break;
+      if (col + cell.width > width) {
+        out += "…";
+        break;
+      }
       if (!active || !samePaint(active, cell.paint)) {
         out += paintToAnsi(cell.paint);
         active = cell.paint;

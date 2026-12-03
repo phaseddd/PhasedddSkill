@@ -8,7 +8,7 @@ import { renderStatusline } from "./design/renderer.js";
 import { startMcpServer } from "./protocol/mcp-server.js";
 import { runPreview } from "./cli/preview.js";
 import { installStatusline, uninstallStatusline } from "./cli/installer.js";
-import type { PaletteId, RenderVariant, SkinId } from "./protocol/types.js";
+import type { ContextWidget, GlyphMode, PaletteId, PresetId, SkinId } from "./protocol/types.js";
 
 function parseFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -20,22 +20,22 @@ function parseFlagValue(args: string[], flag: string): string | undefined {
 }
 
 function printHelp(): void {
-  console.log(`codex-cometix — Custom Codex CLI Statusline (Dual-Line Studio & DS Fat Fish Edition)
+  console.log(`codex-cometix v2 — CCometixLine-aligned Custom Statusline for Codex CLI (v0.173.0+)
 
 Usage:
-  codex-cometix                           Start stdio MCP statusline server (for Codex CLI)
+  codex-cometix                           Start stdio MCP statusline server (2026-07-28 + 2025-06-18)
   codex-cometix preview [options]         Preview statusline directly in terminal
-    --whale                               Preview DS Fat Fish edition
-    --animate                             Play live 1 FPS idle -> 《落泪》 dance animation
-    --frames                              Print all 8 《落泪》 dance beats statically
-    --all-skins                           Compare editorial, pill, and plain skins
-    --all-palettes                        Compare all 8 curated light/dark palettes
-    --skin <editorial|pill|plain>         Override skin
-    --palette <name>                      Override palette (default: gruvbox-light)
+    --preset <default|minimal>            Override layout preset (2-line default / 1-line minimal)
+    --skin <plain|pill|powerline|bracket> Override skin
+    --palette <name>                      Override palette (default: terminal)
+    --glyphs <nerd|unicode|ascii>         Override glyph tier
+    --context <bar|gauge|text>            Override context widget form
+    --egg-label <text> --egg-href <url>   Preview optional rightmost hyperlink slot
+    --all-skins                           Compare all 4 skins
+    --all-palettes                        Compare all 10 palettes
     --width <cols>                        Simulate terminal width
-  codex-cometix install [--standard|--whale] [--clean-legacy]
-                                          Configure ~/.codex/config.toml automatically
-  codex-cometix uninstall                 Remove codex-cometix from ~/.codex/config.toml
+  codex-cometix install [--clean-legacy]  Configure $CODEX_HOME/config.toml automatically
+  codex-cometix uninstall                 Remove codex-cometix from $CODEX_HOME/config.toml
 `);
 }
 
@@ -55,9 +55,10 @@ async function main(): Promise<void> {
     });
 
     startMcpServer({
-      render: (state, variant) => {
+      serverVersion: "2.0.0",
+      render: (state) => {
         const config = configLoader.get();
-        const ctx = tracker.buildRenderContext(state, config, variant);
+        const ctx = tracker.buildRenderContext(state, config);
         return renderStatusline(ctx);
       },
     });
@@ -72,19 +73,19 @@ async function main(): Promise<void> {
   if (cmd === "preview") {
     const configLoader = new ConfigLoader();
     const loaded = configLoader.get();
-    const skin = parseFlagValue(args, "--skin") as SkinId | undefined;
-    const palette = parseFlagValue(args, "--palette") as PaletteId | undefined;
     const widthRaw = parseFlagValue(args, "--width");
     const width = widthRaw ? Number.parseInt(widthRaw, 10) : undefined;
 
     await runPreview(loaded ?? DEFAULT_CONFIG, {
-      variant: args.includes("--whale") ? "whale" : "standard",
-      skin,
-      palette,
+      preset: parseFlagValue(args, "--preset") as PresetId | undefined,
+      skin: parseFlagValue(args, "--skin") as SkinId | undefined,
+      palette: parseFlagValue(args, "--palette") as PaletteId | undefined,
+      glyphs: parseFlagValue(args, "--glyphs") as GlyphMode | undefined,
+      contextWidget: parseFlagValue(args, "--context") as ContextWidget | undefined,
+      eggLabel: parseFlagValue(args, "--egg-label"),
+      eggHref: parseFlagValue(args, "--egg-href"),
       allSkins: args.includes("--all-skins"),
       allPalettes: args.includes("--all-palettes"),
-      animate: args.includes("--animate"),
-      frames: args.includes("--frames"),
       width: width && !Number.isNaN(width) ? width : undefined,
     });
     return;
@@ -95,17 +96,15 @@ async function main(): Promise<void> {
     const bundlePath = currentFile.endsWith(".mjs")
       ? currentFile
       : path.resolve(path.dirname(currentFile), "../dist/index.mjs");
-    const defaultVariant: RenderVariant = args.includes("--standard") ? "standard" : "whale";
     const result = installStatusline({
       bundlePath,
-      defaultVariant,
       removeLegacyPython: args.includes("--clean-legacy"),
     });
-    console.log(`Installed codex-cometix (${defaultVariant}) -> ${result.configPath}`);
+    console.log(`Installed codex-cometix (v2) -> ${result.configPath}`);
     if (result.removedLegacyFile) {
-      console.log("Removed legacy ~/.codex/statuslines/session-status.py");
+      console.log("Removed legacy session-status.py");
     }
-    console.log("Restart Codex CLI or run /statusline to switch between Standard and DS Fat Fish editions.");
+    console.log("Restart Codex CLI or run /statusline to activate Cometix · Statusline.");
     return;
   }
 

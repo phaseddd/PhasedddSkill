@@ -1,465 +1,212 @@
 import type { Color, PaletteId } from "../protocol/types.js";
 
-/**
- * Semantic color palette for all 3 skins (editorial, pill, plain).
- * Every palette is hand-tuned as a cohesive light or dark visual system.
- */
+export type Category =
+  | "identity"
+  | "workspace"
+  | "vcs"
+  | "context"
+  | "quota"
+  | "cost"
+  | "cache"
+  | "timing"
+  | "system"
+  | "custom";
+
 export interface Palette {
   id: PaletteId;
-  mode: "light" | "dark" | "adaptive";
-  /** Anchor focal badge for Model + Reasoning Effort (editorial & pill) */
-  badgeModelBg: Color | null;
-  badgeModelFg: Color;
-  badgeEffortFg: Color;
-  /** Subtle surface for pill skin modules */
-  pillBg: Color | null;
-  pillBgAlt: Color | null;
-  /** Run-state semantic chips */
-  stateReadyBg: Color | null;
-  stateReadyFg: Color;
-  stateWorkBg: Color | null;
-  stateWorkFg: Color;
-  stateThinkBg: Color | null;
-  stateThinkFg: Color;
-  stateWaitBg: Color | null;
-  stateWaitFg: Color;
-  /** Workspace & Git */
-  dir: Color;
-  gitBranch: Color;
-  gitClean: Color;
-  gitDirty: Color;
-  gitAheadBehind: Color;
-  gitAdd: Color;
-  gitDel: Color;
-  /** Gauges & telemetry */
-  ctxOk: Color;
-  ctxWarn: Color;
-  ctxCrit: Color;
-  barTrack: Color;
-  sparkline: Color;
-  cache: Color;
-  quota5h: Color;
-  quota7d: Color;
-  paceFast: Color;
-  paceSlow: Color;
-  paceEven: Color;
-  /** Cost & Timing */
-  cost: Color;
-  costToday: Color;
-  timing: Color;
-  tps: Color;
-  /** Structural typography */
-  sep: Color;
+  light: boolean;
+  good: Color;
+  warn: Color;
+  crit: Color;
+  accent: Color;
   muted: Color;
-  text: Color;
-  /** DS Fat Fish pixel-art palette tuned for contrast against light vs dark canvas */
-  whale: {
-    body: Color;
-    bodyDeep: Color;
-    highlight: Color;
-    belly: Color;
-    outline: Color;
-    eye: Color;
-    blush: Color;
-    tear: Color;
-    heart: Color;
-    sparkle: Color;
-    bubble: Color;
-    note: Color;
+  separator: Color;
+  ink: Color;
+  surface: Color;
+  onFill: Color;
+  categories: Record<Category, Color>;
+}
+
+function definePalette(
+  id: PaletteId,
+  light: boolean,
+  [good, warn, crit, accent, muted, separator, ink, surface, onFill]: [
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+  ],
+  [identity, workspace, vcs, context, quota, cost, cache, timing, system]: [
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+    Color,
+  ],
+): Palette {
+  return {
+    id,
+    light,
+    good,
+    warn,
+    crit,
+    accent,
+    muted,
+    separator,
+    ink,
+    surface,
+    onFill,
+    categories: {
+      identity,
+      workspace,
+      vcs,
+      context,
+      quota,
+      cost,
+      cache,
+      timing,
+      system,
+      custom: accent,
+    },
   };
 }
 
-const WHALE_LIGHT = {
-  body: "#3B5BDB",
-  bodyDeep: "#2B44B8",
-  highlight: "#748FFC",
-  belly: "#F1F5FF",
-  outline: "#1B2559",
-  eye: "#111827",
-  blush: "#F06595",
-  tear: "#0CA6E9",
-  heart: "#E03131",
-  sparkle: "#D97706",
-  bubble: "#228BE6",
-  note: "#AE3EC9",
-} as const;
-
-const WHALE_DARK = {
-  body: "#4D6BFE",
-  bodyDeep: "#3651D9",
-  highlight: "#8CA2FF",
-  belly: "#EDF2FF",
-  outline: "#18224D",
-  eye: "#0F172A",
-  blush: "#FF7AA2",
-  tear: "#38BDF8",
-  heart: "#FB7185",
-  sparkle: "#FBBF24",
-  bubble: "#7DD3FC",
-  note: "#E879F9",
-} as const;
-
+/**
+ * Curated palettes aligned to Haleclipse/CCometixLine (master @ 1749ff85)
+ * plus Gruvbox Light and Cometix Light/Dark from ncdeng/agy-zh-pack (main @ 310f73c5).
+ */
 export const PALETTES: Record<PaletteId, Palette> = {
-  /**
-   * Default — hand-crafted for warm parchment / Gruvbox Light (#fbf1c7) terminals.
-   * Inspired by Swiss editorial typography + tactile studio instrumentation.
-   */
-  "gruvbox-light": {
-    id: "gruvbox-light",
-    mode: "light",
-    badgeModelBg: "#3C3836",
-    badgeModelFg: "#FBF1C7",
-    badgeEffortFg: "#FABD2F",
-    pillBg: "#EBDBB2",
-    pillBgAlt: "#E4D3A8",
-    stateReadyBg: "#E3E8C8",
-    stateReadyFg: "#427B58",
-    stateWorkBg: "#F6DFB8",
-    stateWorkFg: "#AF3A03",
-    stateThinkBg: "#EAD8E2",
-    stateThinkFg: "#8F3F71",
-    stateWaitBg: "#F3E2B3",
-    stateWaitFg: "#B57614",
-    dir: "#B57614",
-    gitBranch: "#8F3F71",
-    gitClean: "#427B58",
-    gitDirty: "#AF3A03",
-    gitAheadBehind: "#076678",
-    gitAdd: "#79740E",
-    gitDel: "#9D0006",
-    ctxOk: "#076678",
-    ctxWarn: "#B57614",
-    ctxCrit: "#9D0006",
-    barTrack: "#D5C4A1",
-    sparkline: "#427B58",
-    cache: "#427B58",
-    quota5h: "#076678",
-    quota7d: "#8F3F71",
-    paceFast: "#AF3A03",
-    paceSlow: "#427B58",
-    paceEven: "#7C6F64",
-    cost: "#79740E",
-    costToday: "#9D5B10",
-    timing: "#665C54",
-    tps: "#076678",
-    sep: "#BDAE93",
-    muted: "#7C6F64",
-    text: "#3C3836",
-    whale: WHALE_LIGHT,
-  },
-
-  "gruvbox-dark": {
-    id: "gruvbox-dark",
-    mode: "dark",
-    badgeModelBg: "#458588",
-    badgeModelFg: "#FBF1C7",
-    badgeEffortFg: "#FABD2F",
-    pillBg: "#3C3836",
-    pillBgAlt: "#504945",
-    stateReadyBg: "#343D2C",
-    stateReadyFg: "#B8BB26",
-    stateWorkBg: "#4D3422",
-    stateWorkFg: "#FE8019",
-    stateThinkBg: "#44303B",
-    stateThinkFg: "#D3869B",
-    stateWaitBg: "#4B3D24",
-    stateWaitFg: "#FABD2F",
-    dir: "#FABD2F",
-    gitBranch: "#D3869B",
-    gitClean: "#B8BB26",
-    gitDirty: "#FE8019",
-    gitAheadBehind: "#83A598",
-    gitAdd: "#B8BB26",
-    gitDel: "#FB4934",
-    ctxOk: "#83A598",
-    ctxWarn: "#FABD2F",
-    ctxCrit: "#FB4934",
-    barTrack: "#504945",
-    sparkline: "#8EC07C",
-    cache: "#8EC07C",
-    quota5h: "#83A598",
-    quota7d: "#D3869B",
-    paceFast: "#FE8019",
-    paceSlow: "#8EC07C",
-    paceEven: "#A89984",
-    cost: "#B8BB26",
-    costToday: "#FABD2F",
-    timing: "#BDAE93",
-    tps: "#83A598",
-    sep: "#665C54",
-    muted: "#A89984",
-    text: "#EBDBB2",
-    whale: WHALE_DARK,
-  },
-
-  "catppuccin-latte": {
-    id: "catppuccin-latte",
-    mode: "light",
-    badgeModelBg: "#1E66F5",
-    badgeModelFg: "#EFF1F5",
-    badgeEffortFg: "#F9E2AF",
-    pillBg: "#E6E9EF",
-    pillBgAlt: "#DCE0E8",
-    stateReadyBg: "#DCEEE0",
-    stateReadyFg: "#40A02B",
-    stateWorkBg: "#FCE5D8",
-    stateWorkFg: "#FE640B",
-    stateThinkBg: "#ECE0F8",
-    stateThinkFg: "#8839EF",
-    stateWaitBg: "#F9ECD6",
-    stateWaitFg: "#DF8E1D",
-    dir: "#DF8E1D",
-    gitBranch: "#8839EF",
-    gitClean: "#40A02B",
-    gitDirty: "#FE640B",
-    gitAheadBehind: "#04A5E5",
-    gitAdd: "#40A02B",
-    gitDel: "#D20F39",
-    ctxOk: "#179299",
-    ctxWarn: "#DF8E1D",
-    ctxCrit: "#D20F39",
-    barTrack: "#CCD0DA",
-    sparkline: "#179299",
-    cache: "#40A02B",
-    quota5h: "#1E66F5",
-    quota7d: "#8839EF",
-    paceFast: "#FE640B",
-    paceSlow: "#40A02B",
-    paceEven: "#7C7F93",
-    cost: "#179299",
-    costToday: "#DF8E1D",
-    timing: "#6C6F85",
-    tps: "#1E66F5",
-    sep: "#BCC0CC",
-    muted: "#7C7F93",
-    text: "#4C4F69",
-    whale: WHALE_LIGHT,
-  },
-
-  "catppuccin-mocha": {
-    id: "catppuccin-mocha",
-    mode: "dark",
-    badgeModelBg: "#313244",
-    badgeModelFg: "#89B4FA",
-    badgeEffortFg: "#F9E2AF",
-    pillBg: "#313244",
-    pillBgAlt: "#45475A",
-    stateReadyBg: "#263831",
-    stateReadyFg: "#A6E3A1",
-    stateWorkBg: "#3D2D27",
-    stateWorkFg: "#FAB387",
-    stateThinkBg: "#362B45",
-    stateThinkFg: "#CBA6F7",
-    stateWaitBg: "#3D3729",
-    stateWaitFg: "#F9E2AF",
-    dir: "#F9E2AF",
-    gitBranch: "#CBA6F7",
-    gitClean: "#A6E3A1",
-    gitDirty: "#FAB387",
-    gitAheadBehind: "#89DCEB",
-    gitAdd: "#A6E3A1",
-    gitDel: "#F38BA8",
-    ctxOk: "#94E2D5",
-    ctxWarn: "#F9E2AF",
-    ctxCrit: "#F38BA8",
-    barTrack: "#45475A",
-    sparkline: "#94E2D5",
-    cache: "#A6E3A1",
-    quota5h: "#89B4FA",
-    quota7d: "#CBA6F7",
-    paceFast: "#FAB387",
-    paceSlow: "#A6E3A1",
-    paceEven: "#9399B2",
-    cost: "#94E2D5",
-    costToday: "#F9E2AF",
-    timing: "#A6ADC8",
-    tps: "#89DCEB",
-    sep: "#585B70",
-    muted: "#9399B2",
-    text: "#CDD6F4",
-    whale: WHALE_DARK,
-  },
-
-  "tokyo-night": {
-    id: "tokyo-night",
-    mode: "dark",
-    badgeModelBg: "#292E42",
-    badgeModelFg: "#7AA2F7",
-    badgeEffortFg: "#E0AF68",
-    pillBg: "#24283B",
-    pillBgAlt: "#2F3549",
-    stateReadyBg: "#223331",
-    stateReadyFg: "#9ECE6A",
-    stateWorkBg: "#3A2B24",
-    stateWorkFg: "#FF9E64",
-    stateThinkBg: "#2F2640",
-    stateThinkFg: "#BB9AF7",
-    stateWaitBg: "#383223",
-    stateWaitFg: "#E0AF68",
-    dir: "#E0AF68",
-    gitBranch: "#BB9AF7",
-    gitClean: "#9ECE6A",
-    gitDirty: "#FF9E64",
-    gitAheadBehind: "#7DCFFF",
-    gitAdd: "#9ECE6A",
-    gitDel: "#F7768E",
-    ctxOk: "#2AC3DE",
-    ctxWarn: "#E0AF68",
-    ctxCrit: "#F7768E",
-    barTrack: "#3B4261",
-    sparkline: "#73DACA",
-    cache: "#73DACA",
-    quota5h: "#7AA2F7",
-    quota7d: "#BB9AF7",
-    paceFast: "#FF9E64",
-    paceSlow: "#9ECE6A",
-    paceEven: "#787C99",
-    cost: "#73DACA",
-    costToday: "#E0AF68",
-    timing: "#9AA5CE",
-    tps: "#7DCFFF",
-    sep: "#414868",
-    muted: "#787C99",
-    text: "#C0CAF5",
-    whale: WHALE_DARK,
-  },
-
-  "rose-pine": {
-    id: "rose-pine",
-    mode: "dark",
-    badgeModelBg: "#26233A",
-    badgeModelFg: "#EBBCBA",
-    badgeEffortFg: "#F6C177",
-    pillBg: "#26233A",
-    pillBgAlt: "#312E47",
-    stateReadyBg: "#22323A",
-    stateReadyFg: "#9CCFD8",
-    stateWorkBg: "#3B2832",
-    stateWorkFg: "#EB6F92",
-    stateThinkBg: "#312840",
-    stateThinkFg: "#C4A7E7",
-    stateWaitBg: "#393129",
-    stateWaitFg: "#F6C177",
-    dir: "#F6C177",
-    gitBranch: "#C4A7E7",
-    gitClean: "#9CCFD8",
-    gitDirty: "#EBBCBA",
-    gitAheadBehind: "#31748F",
-    gitAdd: "#9CCFD8",
-    gitDel: "#EB6F92",
-    ctxOk: "#9CCFD8",
-    ctxWarn: "#F6C177",
-    ctxCrit: "#EB6F92",
-    barTrack: "#403D52",
-    sparkline: "#9CCFD8",
-    cache: "#9CCFD8",
-    quota5h: "#EBBCBA",
-    quota7d: "#C4A7E7",
-    paceFast: "#EB6F92",
-    paceSlow: "#9CCFD8",
-    paceEven: "#908CAA",
-    cost: "#F6C177",
-    costToday: "#EBBCBA",
-    timing: "#908CAA",
-    tps: "#9CCFD8",
-    sep: "#524F67",
-    muted: "#908CAA",
-    text: "#E0DEF4",
-    whale: WHALE_DARK,
-  },
-
-  nord: {
-    id: "nord",
-    mode: "dark",
-    badgeModelBg: "#3B4252",
-    badgeModelFg: "#88C0D0",
-    badgeEffortFg: "#EBCB8B",
-    pillBg: "#3B4252",
-    pillBgAlt: "#434C5E",
-    stateReadyBg: "#33423D",
-    stateReadyFg: "#A3BE8C",
-    stateWorkBg: "#4A3A36",
-    stateWorkFg: "#D08770",
-    stateThinkBg: "#43394A",
-    stateThinkFg: "#B48EAD",
-    stateWaitBg: "#494336",
-    stateWaitFg: "#EBCB8B",
-    dir: "#EBCB8B",
-    gitBranch: "#B48EAD",
-    gitClean: "#A3BE8C",
-    gitDirty: "#D08770",
-    gitAheadBehind: "#81A1C1",
-    gitAdd: "#A3BE8C",
-    gitDel: "#BF616A",
-    ctxOk: "#88C0D0",
-    ctxWarn: "#EBCB8B",
-    ctxCrit: "#BF616A",
-    barTrack: "#4C566A",
-    sparkline: "#8FBCBB",
-    cache: "#A3BE8C",
-    quota5h: "#88C0D0",
-    quota7d: "#B48EAD",
-    paceFast: "#D08770",
-    paceSlow: "#A3BE8C",
-    paceEven: "#81A1C1",
-    cost: "#8FBCBB",
-    costToday: "#EBCB8B",
-    timing: "#D8DEE9",
-    tps: "#88C0D0",
-    sep: "#4C566A",
-    muted: "#9AA5B8",
-    text: "#ECEFF4",
-    whale: WHALE_DARK,
-  },
-
-  /**
-   * Adaptive fallback using Codex native semantic theme colors.
-   */
-  terminal: {
-    id: "terminal",
-    mode: "adaptive",
-    badgeModelBg: null,
-    badgeModelFg: "status-model",
-    badgeEffortFg: "accent",
-    pillBg: null,
-    pillBgAlt: null,
-    stateReadyBg: null,
-    stateReadyFg: "green",
-    stateWorkBg: null,
-    stateWorkFg: "yellow",
-    stateThinkBg: null,
-    stateThinkFg: "magenta",
-    stateWaitBg: null,
-    stateWaitFg: "cyan",
-    dir: "status-path",
-    gitBranch: "status-branch",
-    gitClean: "green",
-    gitDirty: "yellow",
-    gitAheadBehind: "cyan",
-    gitAdd: "green",
-    gitDel: "red",
-    ctxOk: "status-progress",
-    ctxWarn: "yellow",
-    ctxCrit: "red",
-    barTrack: "status-metadata",
-    sparkline: "cyan",
-    cache: "green",
-    quota5h: "status-limit",
-    quota7d: "magenta",
-    paceFast: "yellow",
-    paceSlow: "green",
-    paceEven: "status-metadata",
-    cost: "status-usage",
-    costToday: "yellow",
-    timing: "status-metadata",
-    tps: "cyan",
-    sep: "status-metadata",
-    muted: "status-metadata",
-    text: "primary",
-    whale: WHALE_DARK,
-  },
+  terminal: definePalette(
+    "terminal",
+    false,
+    ["green", "yellow", "red", "accent", "status-metadata", "white", "primary", "surface", "black"],
+    ["cyan", "green", "blue", "magenta", "cyan", "yellow", "blue", "magenta", "status-metadata"],
+  ),
+  "catppuccin-mocha": definePalette(
+    "catppuccin-mocha",
+    false,
+    ["#a6e3a1", "#f9e2af", "#f38ba8", "#89b4fa", "#6c7086", "#585b70", "#cdd6f4", "#1e1e2e", "#11111b"],
+    ["#b4befe", "#94e2d5", "#74c7ec", "#cba6f7", "#fab387", "#f9e2af", "#89dceb", "#f2cdcd", "#7f849c"],
+  ),
+  "catppuccin-latte": definePalette(
+    "catppuccin-latte",
+    true,
+    ["#40a02b", "#df8e1d", "#d20f39", "#1e66f5", "#9ca0b0", "#9ca0b0", "#4c4f69", "#eff1f5", "#eff1f5"],
+    ["#7287fd", "#179299", "#209fb5", "#8839ef", "#fe640b", "#df8e1d", "#04a5e5", "#dd7878", "#8c8fa1"],
+  ),
+  "tokyo-night": definePalette(
+    "tokyo-night",
+    false,
+    ["#9ece6a", "#e0af68", "#f7768e", "#7aa2f7", "#565f89", "#565f89", "#c0caf5", "#1a1b26", "#1a1b26"],
+    ["#7aa2f7", "#9ece6a", "#7dcfff", "#bb9af7", "#ff9e64", "#e0af68", "#73daca", "#2ac3de", "#565f89"],
+  ),
+  "rose-pine": definePalette(
+    "rose-pine",
+    false,
+    ["#9ccfd8", "#f6c177", "#eb6f92", "#c4a7e7", "#6e6a86", "#6e6a86", "#e0def4", "#191724", "#191724"],
+    ["#c4a7e7", "#9ccfd8", "#31748f", "#ebbcba", "#f6c177", "#f6c177", "#9ccfd8", "#c4a7e7", "#908caa"],
+  ),
+  "gruvbox-dark": definePalette(
+    "gruvbox-dark",
+    false,
+    ["#b8bb26", "#fabd2f", "#fb4934", "#83a598", "#928374", "#504945", "#ebdbb2", "#282828", "#282828"],
+    ["#83a598", "#b8bb26", "#8ec07c", "#d3869b", "#fe8019", "#fabd2f", "#8ec07c", "#83a598", "#928374"],
+  ),
+  "gruvbox-light": definePalette(
+    "gruvbox-light",
+    true,
+    ["#79740e", "#b57614", "#9d0006", "#076678", "#928374", "#d5c4a1", "#3c3836", "#fbf1c7", "#fbf1c7"],
+    ["#076678", "#427b58", "#427b58", "#8f3f71", "#af3a03", "#9d0006", "#427b58", "#b57614", "#928374"],
+  ),
+  nord: definePalette(
+    "nord",
+    false,
+    ["#a3be8c", "#ebcb8b", "#bf616a", "#88c0d0", "#4c566a", "#4c566a", "#d8dee9", "#2e3440", "#2e3440"],
+    ["#88c0d0", "#a3be8c", "#81a1c1", "#b48ead", "#d08770", "#ebcb8b", "#8fbcbb", "#b48ead", "#616e88"],
+  ),
+  "cometix-dark": definePalette(
+    "cometix-dark",
+    false,
+    ["#a6e3a1", "#f9e2af", "#f38ba8", "#89b4fa", "#7f849c", "#585b70", "#cdd6f4", "#1e1e2e", "#1e1e2e"],
+    ["#b4befe", "#94e2d5", "#74c7ec", "#cba6f7", "#fab387", "#f5c2e7", "#89dceb", "#f2cdcd", "#7f849c"],
+  ),
+  "cometix-light": definePalette(
+    "cometix-light",
+    true,
+    ["#40a02b", "#c9800f", "#d20f39", "#1e66f5", "#8c8fa1", "#c9c6bc", "#4c4f69", "#fffefb", "#ffffff"],
+    ["#5c64d6", "#158a90", "#158a90", "#8839ef", "#e0620d", "#c03d8e", "#1b8fbf", "#c4566a", "#8c8fa1"],
+  ),
 };
 
+export const PALETTE_IDS: readonly PaletteId[] = Object.keys(PALETTES) as PaletteId[];
+
 export function getPalette(id: PaletteId): Palette {
-  return PALETTES[id] ?? PALETTES["gruvbox-dark"];
+  return PALETTES[id] ?? PALETTES.terminal;
+}
+
+// ---------------------------------------------------------------------------
+// RGB Blending & WCAG Contrast Helpers (for filled skins & dual-line pace bars)
+// ---------------------------------------------------------------------------
+
+function isHex(color: Color | undefined): color is `#${string}` {
+  return typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color);
+}
+
+function hexToRgb(color: `#${string}`): [number, number, number] {
+  return [
+    Number.parseInt(color.slice(1, 3), 16),
+    Number.parseInt(color.slice(3, 5), 16),
+    Number.parseInt(color.slice(5, 7), 16),
+  ];
+}
+
+export function mixColor(from: Color, to: Color, t: number): Color | undefined {
+  if (!isHex(from) || !isHex(to)) return undefined;
+  const a = hexToRgb(from);
+  const b = hexToRgb(to);
+  const clamped = Math.min(1, Math.max(0, t));
+  const out = a.map((v, i) => Math.round(v + (b[i]! - v) * clamped).toString(16).padStart(2, "0"));
+  return `#${out.join("")}` as Color;
+}
+
+function relativeLuminance(color: `#${string}`): number {
+  const [r, g, b] = hexToRgb(color).map((byte) => {
+    const c = byte / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+export function contrastRatio(fg: Color, bg: Color): number | null {
+  if (!isHex(fg) || !isHex(bg)) return null;
+  const l1 = relativeLuminance(fg) + 0.05;
+  const l2 = relativeLuminance(bg) + 0.05;
+  return l1 > l2 ? l1 / l2 : l2 / l1;
+}
+
+/**
+ * Ensures foreground `fg` meets WCAG AA (>= 4.5:1) readability on `bg` for hex palettes.
+ */
+export function ensureReadable(fg: Color, bg?: Color): Color {
+  if (!bg) return fg;
+  if (!isHex(fg) || !isHex(bg)) {
+    return fg === bg ? "primary" : fg;
+  }
+  const bgLum = relativeLuminance(bg) + 0.05;
+  const target: Color = bgLum > 0.229 ? "#000000" : "#ffffff";
+  for (let step = 0; step <= 8; step++) {
+    const candidate = step === 0 ? fg : mixColor(fg, target, step / 8)!;
+    const ratio = contrastRatio(candidate, bg);
+    if (ratio !== null && ratio >= 4.5) return candidate;
+  }
+  return target;
 }

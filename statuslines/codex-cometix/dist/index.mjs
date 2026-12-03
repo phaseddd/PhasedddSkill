@@ -5,167 +5,393 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config/schema.ts
+import { readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join as join2 } from "node:path";
+
+// src/protocol/types.ts
+var CODEX_LIMITS = {
+  MAX_JSON_BYTES: 64 * 1024,
+  MAX_TEXT_BYTES: 16 * 1024,
+  MAX_NODES: 256,
+  MAX_DEPTH: 16,
+  MAX_LINK_HREF_BYTES: 8 * 1024
+};
+var ENTRYPOINTS = {
+  SERVER_NAME: "codex-cometix",
+  TOOL_NAME: "statusline",
+  TOOL_TITLE: "Cometix \xB7 Statusline",
+  RESOURCE_URI: "ui://codex-cometix/statusline"
+};
+var MCP_VERSIONS = {
+  MODERN: "2026-07-28",
+  LEGACY: "2025-06-18",
+  SUPPORTED: ["2026-07-28", "2025-06-18"]
+};
+var VALID_JUSTIFY = /* @__PURE__ */ new Set(["start", "center", "end", "between"]);
+function isValidLinkHref(href) {
+  if (typeof href !== "string" || !href) return false;
+  if (Buffer.byteLength(href, "utf8") > CODEX_LIMITS.MAX_LINK_HREF_BYTES) return false;
+  if (/[\p{Cc}\p{Cs}]/u.test(href)) return false;
+  try {
+    const parsed = new URL(href);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+function inspectUiTree(tree) {
+  const json = JSON.stringify(tree);
+  const jsonBytes = Buffer.byteLength(json, "utf8");
+  if (tree === null) {
+    return { nodes: 0, maxDepth: 0, textBytes: 0, jsonBytes, valid: true };
+  }
+  let nodes = 0;
+  let maxDepth = 0;
+  let textBytes = 0;
+  const stack = [{ node: tree, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    nodes += 1;
+    if (current.depth > maxDepth) maxDepth = current.depth;
+    if (typeof current.node === "string") {
+      if (new RegExp("\\p{Cs}", "u").test(current.node)) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: "Invalid lone surrogate in text leaf"
+        };
+      }
+      textBytes += Buffer.byteLength(current.node, "utf8");
+      continue;
+    }
+    if (current.node.type === "link") {
+      if (!isValidLinkHref(current.node.props?.href)) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: `Invalid link href: ${String(current.node.props?.href)}`
+        };
+      }
+    }
+    if (current.node.type === "row") {
+      const gap = current.node.props.gap;
+      if (!Number.isSafeInteger(gap) || gap < 0) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: `Invalid row gap: ${String(gap)}`
+        };
+      }
+      const justify = current.node.props.justify;
+      if (justify !== void 0 && !VALID_JUSTIFY.has(justify)) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: `Invalid row justify: ${String(justify)}`
+        };
+      }
+    }
+    for (const child of current.node.children) {
+      if (child !== null) {
+        stack.push({ node: child, depth: current.depth + 1 });
+      }
+    }
+  }
+  if (jsonBytes > CODEX_LIMITS.MAX_JSON_BYTES) {
+    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `JSON ${jsonBytes}B > 64KiB` };
+  }
+  if (nodes > CODEX_LIMITS.MAX_NODES) {
+    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `Nodes ${nodes} > 256` };
+  }
+  if (maxDepth > CODEX_LIMITS.MAX_DEPTH) {
+    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `Depth ${maxDepth} > 16` };
+  }
+  if (textBytes > CODEX_LIMITS.MAX_TEXT_BYTES) {
+    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `Text ${textBytes}B > 16KiB` };
+  }
+  return { nodes, maxDepth, textBytes, jsonBytes, valid: true };
+}
+
+// src/config/models-cache.ts
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-
-// src/config/pricing.ts
-function rate(inputPerMillion, cachedInputPerMillion, outputPerMillion) {
-  return { inputPerMillion, cachedInputPerMillion, outputPerMillion };
+function normalizeModelKey(value) {
+  return value.trim().toLowerCase().replace(/[\s_]+/g, "-").replace(/(claude-(?:opus|sonnet|haiku)-\d+)\.(?=\d)/g, "$1-");
 }
-var codexRate = rate(1.75, 0.175, 14);
-var gpt5Rate = rate(1.25, 0.125, 10);
-var codexMiniRate = rate(1.5, 0.375, 6);
-var gpt6SolRate = rate(2, 0.2, 10);
-var deepseekFlashRate = rate(0.15, 3e-3, 0.6);
-var deepseekV32Rate = rate(0.28, 0.028, 0.42);
-var BUILTIN_PRICING = {
-  "gpt-6": gpt6SolRate,
-  "gpt-6-sol": gpt6SolRate,
-  "gpt-6-astra": rate(10, 1, 50),
-  "gpt-6-luna": rate(0.1, 0.01, 0.5),
-  "gpt-6.1-sol": rate(2, 0.1, 10),
-  "gpt-6.1-terra": rate(1, 0.05, 5),
-  "gpt-6.2-astra": rate(8, 0.4, 40),
-  "gpt-6.2-sol": rate(2, 0.1, 10),
-  "gpt-5.6-sol": rate(4, 0.4, 20),
-  "gpt-5.6-terra": rate(2, 0.2, 12),
-  "gpt-5.6-luna": rate(0.2, 0.02, 1.2),
-  "gpt-5.5": rate(5, 0.5, 30),
-  "gpt-5.5-pro": rate(30, 30, 180),
-  "gpt-5.4": rate(2.5, 0.25, 15),
-  "gpt-5.4-pro": rate(30, 30, 180),
-  "gpt-5.4-mini": rate(0.75, 0.075, 4.5),
-  "gpt-5.4-nano": rate(0.2, 0.02, 1.25),
-  "gpt-5.3": codexRate,
-  "gpt-5.3-codex": codexRate,
-  "gpt-5.2": codexRate,
-  "gpt-5.2-codex": codexRate,
-  "gpt-5.2-pro": rate(21, 21, 168),
-  "gpt-5.1": gpt5Rate,
-  "gpt-5.1-codex-mini": rate(0.25, 0.025, 2),
-  "gpt-5": gpt5Rate,
-  "gpt-5-pro": rate(15, 15, 120),
-  "gpt-5-mini": rate(0.25, 0.025, 2),
-  "gpt-5-nano": rate(0.05, 5e-3, 0.4),
-  o3: rate(2, 0.5, 8),
-  "o3-mini": rate(1.1, 0.55, 4.4),
-  "o3-pro": rate(20, 20, 80),
-  "o4-mini": rate(1.1, 0.275, 4.4),
-  codex: codexRate,
-  "codex-mini": codexMiniRate,
-  "codex-mini-latest": codexMiniRate,
-  "gpt-5-codex": gpt5Rate,
-  "gpt-5.1-codex": gpt5Rate,
-  "gpt-5.1-codex-max": gpt5Rate,
-  "claude-opus": rate(5, 0.5, 25),
-  "claude-opus-4": rate(15, 1.5, 75),
-  "claude-opus-4-5": rate(5, 0.5, 25),
-  "claude-opus-4-6": rate(5, 0.5, 25),
-  "claude-opus-4-7": rate(5, 0.5, 25),
-  "claude-opus-4-8": rate(5, 0.5, 25),
-  "claude-opus-5-5": rate(4, 0.2, 20),
-  "claude-sonnet": rate(3, 0.3, 15),
-  "claude-sonnet-5": rate(2, 0.2, 10),
-  "claude-sonnet-5-5": rate(2, 0.1, 10),
-  "claude-haiku": rate(1, 0.1, 5),
-  "claude-haiku-5-5": rate(0.1, 0.01, 0.5),
-  "claude-3-opus": rate(15, 1.5, 75),
-  "claude-3-5-sonnet": rate(3, 0.3, 15),
-  "claude-3-7-sonnet": rate(3, 0.3, 15),
-  "claude-3-5-haiku": rate(0.8, 0.08, 4),
-  "claude-3-haiku": rate(0.25, 0.03, 1.25),
-  "gemini-2.5-pro": rate(1.25, 0.125, 10),
-  "gemini-2.5-flash": rate(0.3, 0.03, 2.5),
-  "gemini-2.5-flash-lite": rate(0.1, 0.01, 0.4),
-  // DeepSeek exposes peak and off-peak prices. The estimate uses off-peak rates.
-  deepseek: deepseekFlashRate,
-  "deepseek-flash": deepseekFlashRate,
-  "deepseek-v4-flash": deepseekFlashRate,
-  "deepseek-v4-pro": rate(0.66, 0.022, 1.98),
-  "deepseek-v3.2": deepseekV32Rate,
-  "deepseek-chat": deepseekV32Rate,
-  "deepseek-reasoner": deepseekV32Rate
-};
-function nonNegativeNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+function isNonNegNum(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 function isModelPriceRate(value) {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const candidate = value;
-  return nonNegativeNumber(candidate.inputPerMillion) && nonNegativeNumber(candidate.cachedInputPerMillion) && nonNegativeNumber(candidate.outputPerMillion);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const rate = value;
+  return isNonNegNum(rate.inputPerMillion) && isNonNegNum(rate.cachedInputPerMillion) && isNonNegNum(rate.outputPerMillion);
 }
-function modelKey(value) {
-  if (typeof value !== "string") return "";
-  return value.trim().toLowerCase().replace(/[\s_\u2010-\u2015]+/g, "-").replace(/(claude-(?:(?:opus|sonnet|haiku)-)?\d+)\.(?=\d)/g, "$1-");
+function estimateTokenCostUsd(usage, rate) {
+  if (!usage || !isModelPriceRate(rate)) return null;
+  const tokens = (value) => isNonNegNum(value) ? value : 0;
+  const input = (tokens(usage.other_input_tokens) + tokens(usage.cache_write_input_tokens)) / 1e6;
+  const cached = tokens(usage.cache_read_input_tokens) / 1e6;
+  const output = tokens(usage.output_tokens) / 1e6;
+  if (input === 0 && cached === 0 && output === 0) return null;
+  const usd = input * rate.inputPerMillion + cached * rate.cachedInputPerMillion + output * rate.outputPerMillion;
+  return Number.isFinite(usd) ? usd : null;
 }
-var builtinEntries = Object.entries(BUILTIN_PRICING);
-function longestMatch(modelId, displayName, entries) {
+function extractPriceRate(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const obj = raw;
+  if (isModelPriceRate(obj)) {
+    return {
+      inputPerMillion: obj.inputPerMillion,
+      cachedInputPerMillion: obj.cachedInputPerMillion,
+      outputPerMillion: obj.outputPerMillion
+    };
+  }
+  const input = obj.input_per_million ?? obj.input_cost_per_million ?? obj.in;
+  const cached = obj.cached_input_per_million ?? obj.cache_read_per_million ?? obj.cache ?? input;
+  const output = obj.output_per_million ?? obj.output_cost_per_million ?? obj.out;
+  if (isNonNegNum(input) && isNonNegNum(cached) && isNonNegNum(output)) {
+    return {
+      inputPerMillion: input,
+      cachedInputPerMillion: cached,
+      outputPerMillion: output
+    };
+  }
+  return void 0;
+}
+function parsePriceTiers(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+  const obj = entry;
+  const direct = extractPriceRate(obj);
+  if (direct) return [{ untilDate: null, rate: direct }];
+  const tiers = [];
+  if (Array.isArray(obj.t)) {
+    for (const tier of obj.t) {
+      if (!Array.isArray(tier) || tier.length < 2) continue;
+      const [untilDate, rawRates] = tier;
+      const rate = extractPriceRate(rawRates);
+      if (rate && (untilDate === null || typeof untilDate === "string")) {
+        tiers.push({ untilDate, rate });
+      }
+    }
+  }
+  return tiers;
+}
+function pricingDateKey(nowMs) {
+  const shifted = new Date(nowMs - 8 * 60 * 60 * 1e3);
+  const valid = Number.isNaN(shifted.getTime()) ? /* @__PURE__ */ new Date() : shifted;
+  return valid.toISOString().slice(0, 10);
+}
+function codexHomeDir() {
+  return process.env.CODEX_HOME || join(homedir(), ".codex");
+}
+function getCodexModelsCachePath() {
+  return process.env.CODEX_MODELS_CACHE_PATH || join(codexHomeDir(), "models_cache.json");
+}
+function getExternalPricesPath() {
+  return process.env.CODEX_COMETIX_PRICES || join(codexHomeDir(), "cometix-prices.json");
+}
+function matchPrice(modelId, displayName, prices) {
+  const id = typeof modelId === "string" ? normalizeModelKey(modelId) : "";
+  const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
   let best = null;
   let bestLength = 0;
   let bestRank = 0;
-  for (const [key, price] of entries) {
-    if (!key || key.length < bestLength) continue;
-    const rank = modelId === key ? 4 : modelId.startsWith(key) ? 3 : modelId.includes(key) ? 2 : displayName.includes(key) ? 1 : 0;
-    if (rank === 0 || key.length === bestLength && rank <= bestRank) continue;
-    best = price;
+  for (const [key, rate] of Object.entries(prices)) {
+    const rank = id === key ? 4 : id.startsWith(key) ? 3 : id.includes(key) ? 2 : name.includes(key) ? 1 : 0;
+    if (rank === 0 || key.length < bestLength || key.length === bestLength && rank <= bestRank) continue;
+    best = rate;
     bestLength = key.length;
     bestRank = rank;
   }
   return best;
 }
-function resolveModelPrice(modelId, displayName, overrides) {
-  const id = modelKey(modelId);
-  const name = modelKey(displayName);
-  const overrideEntries = Object.entries(overrides ?? {}).filter(([, price]) => isModelPriceRate(price)).map(([key, price]) => [modelKey(key), price]);
-  return longestMatch(id, name, overrideEntries) ?? longestMatch(id, name, builtinEntries);
-}
-function estimateTokenCostUsd(usage, rate2) {
-  if (!usage || !isModelPriceRate(rate2)) return null;
-  const tokens = (value) => nonNegativeNumber(value) ? value : 0;
-  const input = tokens(usage.other_input_tokens) + tokens(usage.cache_write_input_tokens);
-  const cached = tokens(usage.cache_read_input_tokens);
-  const output = tokens(usage.output_tokens);
-  if (input === 0 && cached === 0 && output === 0) return null;
-  const cost = input / 1e6 * rate2.inputPerMillion + cached / 1e6 * rate2.cachedInputPerMillion + output / 1e6 * rate2.outputPerMillion;
-  return Number.isFinite(cost) ? cost : null;
-}
+var LocalModelsRegistry = class {
+  modelsCachePath;
+  externalPricesPath;
+  modelsCacheVer;
+  externalPricesVer;
+  cachedModels = /* @__PURE__ */ new Map();
+  externalPriceTiers = /* @__PURE__ */ new Map();
+  constructor(options = {}) {
+    this.modelsCachePath = options.modelsCachePath;
+    this.externalPricesPath = options.externalPricesPath;
+  }
+  resolveModelsPath() {
+    return this.modelsCachePath ?? getCodexModelsCachePath();
+  }
+  resolvePricesPath() {
+    return this.externalPricesPath ?? getExternalPricesPath();
+  }
+  refreshModelsCache() {
+    const filePath = this.resolveModelsPath();
+    try {
+      const stat2 = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (!stat2?.isFile()) {
+        this.modelsCacheVer = void 0;
+        this.cachedModels.clear();
+        return;
+      }
+      const ver = `${filePath}:${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
+      if (ver === this.modelsCacheVer) return;
+      const parsed = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+      const next = /* @__PURE__ */ new Map();
+      if (Array.isArray(parsed?.models)) {
+        for (const item of parsed.models) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const m = item;
+          const slug = typeof m.slug === "string" ? m.slug.trim() : "";
+          if (!slug) continue;
+          const displayName = typeof m.display_name === "string" ? m.display_name.trim() : void 0;
+          const contextWindow = typeof m.context_window === "number" && Number.isFinite(m.context_window) && m.context_window > 0 ? m.context_window : void 0;
+          const effectiveContextWindowPercent = typeof m.effective_context_window_percent === "number" && Number.isFinite(m.effective_context_window_percent) ? m.effective_context_window_percent : void 0;
+          const pricing = extractPriceRate(m.pricing ?? m.cost ?? m.billing);
+          const meta = {
+            slug,
+            displayName,
+            contextWindow,
+            effectiveContextWindowPercent,
+            pricing
+          };
+          next.set(normalizeModelKey(slug), meta);
+          if (displayName) {
+            next.set(normalizeModelKey(displayName), meta);
+          }
+        }
+      }
+      this.cachedModels = next;
+      this.modelsCacheVer = ver;
+    } catch {
+    }
+  }
+  refreshExternalPrices() {
+    const filePath = this.resolvePricesPath();
+    try {
+      const stat2 = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (!stat2?.isFile()) {
+        this.externalPricesVer = void 0;
+        this.externalPriceTiers.clear();
+        return;
+      }
+      const ver = `${filePath}:${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
+      if (ver === this.externalPricesVer) return;
+      const parsed = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+      const sourceMap = parsed && typeof parsed.models === "object" && parsed.models !== null && !Array.isArray(parsed.models) ? parsed.models : parsed;
+      const next = /* @__PURE__ */ new Map();
+      for (const [key, val] of Object.entries(sourceMap ?? {})) {
+        const tiers = parsePriceTiers(val);
+        if (tiers.length > 0) {
+          next.set(normalizeModelKey(key), tiers);
+        }
+      }
+      this.externalPriceTiers = next;
+      this.externalPricesVer = ver;
+    } catch {
+    }
+  }
+  resolveModelMetadata(modelId, displayName) {
+    this.refreshModelsCache();
+    return this.findModelMetadata(modelId, displayName);
+  }
+  /** Resolve metadata and, when needed, pricing against the same model cache read. */
+  resolveForRender(modelId, displayName, pricing) {
+    if (!modelId && !displayName) return { model: null, price: null };
+    this.refreshModelsCache();
+    const model = this.findModelMetadata(modelId, displayName);
+    const price = pricing ? matchPrice(modelId, displayName, this.mergedPricingOverrides(pricing.overrides, pricing.nowMs)) : null;
+    return { model, price };
+  }
+  findModelMetadata(modelId, displayName) {
+    for (const candidate of [modelId, displayName]) {
+      if (typeof candidate !== "string" || !candidate) continue;
+      const exact = this.cachedModels.get(normalizeModelKey(candidate));
+      if (exact) return exact;
+    }
+    return null;
+  }
+  getMergedPricingOverrides(userOverrides, nowMs = Date.now()) {
+    this.refreshModelsCache();
+    return this.mergedPricingOverrides(userOverrides, nowMs);
+  }
+  mergedPricingOverrides(userOverrides, nowMs) {
+    this.refreshExternalPrices();
+    const merged = {};
+    for (const [key, meta] of this.cachedModels.entries()) {
+      if (meta.pricing) merged[key] = meta.pricing;
+    }
+    const todayKey = pricingDateKey(nowMs);
+    for (const [key, tiers] of this.externalPriceTiers.entries()) {
+      const active = tiers.find((t) => t.untilDate === null || todayKey < t.untilDate);
+      if (active) merged[key] = active.rate;
+    }
+    if (userOverrides) {
+      for (const [rawKey, rate] of Object.entries(userOverrides)) {
+        const norm = normalizeModelKey(rawKey);
+        if (norm && isModelPriceRate(rate)) merged[norm] = rate;
+      }
+    }
+    return merged;
+  }
+};
 
 // src/config/schema.ts
-var SKINS = ["editorial", "pill", "plain"];
+var PRESETS = ["default", "minimal"];
+var SKINS = ["plain", "pill", "powerline", "bracket"];
 var PALETTES = [
-  "gruvbox-light",
-  "gruvbox-dark",
-  "catppuccin-latte",
+  "terminal",
   "catppuccin-mocha",
+  "catppuccin-latte",
   "tokyo-night",
   "rose-pine",
+  "gruvbox-dark",
+  "gruvbox-light",
   "nord",
-  "terminal"
+  "cometix-dark",
+  "cometix-light"
 ];
 var GLYPHS = ["nerd", "unicode", "ascii"];
 var PERCENT_MODES = ["used", "remaining"];
+var CONTEXT_WIDGETS = ["bar", "gauge", "text"];
 var DEFAULT_CONFIG = Object.freeze({
-  skin: "editorial",
-  palette: "gruvbox-dark",
+  preset: "default",
+  skin: "plain",
+  palette: "terminal",
   glyphs: "nerd",
   percentMode: "used",
-  barWidth: 10,
-  quotaBarWidth: 7,
+  contextWidget: "bar",
+  barWidth: 8,
+  quotaBarWidth: 6,
+  eggLink: null,
   modules: Object.freeze({
+    runState: true,
+    permissions: true,
+    dir: true,
     git: true,
+    gitLines: true,
     cache: true,
-    sparkline: true,
+    quotas: true,
+    paceBar: true,
     cost: true,
     todayCost: true,
-    timer: true,
-    tps: true,
-    quotas: true
+    timer: true
   }),
   pricingOverrides: Object.freeze({})
 });
 function getConfigPath() {
-  return process.env.CODEX_COMETIX_CONFIG || join(homedir(), ".codex", "cometix-statusline.json");
+  return process.env.CODEX_COMETIX_CONFIG || join2(process.env.CODEX_HOME || join2(homedir2(), ".codex"), "cometix-statusline.json");
 }
 function object(value) {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -193,13 +419,24 @@ function normalizeConfig(raw) {
     const { inputPerMillion, cachedInputPerMillion, outputPerMillion } = value;
     return [[key.trim(), { inputPerMillion, cachedInputPerMillion, outputPerMillion }]];
   });
+  const egg = object(config.eggLink);
+  const label = typeof egg?.label === "string" ? egg.label.replace(/[\p{Cc}\p{Cs}\s]+/gu, " ").trim() : "";
+  const href = egg?.href;
+  const labelCols = [...label].reduce((sum, ch) => {
+    const cp = ch.codePointAt(0) ?? 0;
+    const wide = cp >= 4352 && cp <= 4447 || cp >= 11904 && cp <= 42191 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 131072 && cp <= 262141;
+    return sum + (wide ? 2 : 1);
+  }, 0);
   return {
+    preset: select(config.preset, PRESETS, DEFAULT_CONFIG.preset),
     skin: select(config.skin, SKINS, DEFAULT_CONFIG.skin),
     palette: select(config.palette, PALETTES, DEFAULT_CONFIG.palette),
     glyphs: select(config.glyphs, GLYPHS, DEFAULT_CONFIG.glyphs),
     percentMode: select(config.percentMode, PERCENT_MODES, DEFAULT_CONFIG.percentMode),
+    contextWidget: select(config.contextWidget, CONTEXT_WIDGETS, DEFAULT_CONFIG.contextWidget),
     barWidth: width(config.barWidth, DEFAULT_CONFIG.barWidth),
     quotaBarWidth: width(config.quotaBarWidth, DEFAULT_CONFIG.quotaBarWidth),
+    eggLink: label && labelCols >= 1 && labelCols <= 10 && isValidLinkHref(href) ? { label, href } : null,
     modules,
     pricingOverrides: Object.fromEntries(overrides)
   };
@@ -213,21 +450,18 @@ var ConfigLoader = class {
   }
   get() {
     try {
-      const stat2 = statSync(this.filePath, { bigint: true, throwIfNoEntry: false });
+      const stat2 = statSync2(this.filePath, { bigint: true, throwIfNoEntry: false });
       if (stat2?.isFile()) {
         const version = `${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
         if (version !== this.fileVersion) {
+          const json = readFileSync2(this.filePath, "utf8").replace(/^\uFEFF/, "");
+          this.config = normalizeConfig(JSON.parse(json));
           this.fileVersion = version;
-          try {
-            const json = readFileSync(this.filePath, "utf8").replace(/^\uFEFF/, "");
-            this.config = normalizeConfig(JSON.parse(json));
-          } catch {
-            this.config = DEFAULT_CONFIG;
-          }
         }
         return this.config;
       }
     } catch {
+      return this.config;
     }
     this.fileVersion = void 0;
     this.config = DEFAULT_CONFIG;
@@ -240,6 +474,10 @@ import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
+var MAX_CACHED_CWDS = 64;
+var IDLE_MS = 30 * 60 * 1e3;
+var MAX_REFRESHES = 3;
+var activeRefreshes = 0;
 var EMPTY_STATUS = {
   branch: "",
   detached: false,
@@ -294,17 +532,29 @@ var GitCollector = class {
     this.timeoutMs = options.timeoutMs ?? 1500;
   }
   get(cwd, nowMs) {
-    if (!cwd || this.disposed) return null;
-    let entry = this.entries.get(cwd);
-    if (!entry) {
-      entry = { snapshot: null, expiresAt: -Infinity, refreshing: false };
-      this.entries.set(cwd, entry);
+    if (typeof cwd !== "string" || !cwd || this.disposed) return null;
+    const key = resolve(cwd);
+    const now = nowMs ?? Date.now();
+    for (const [path2, item] of this.entries) {
+      if (!item.controller && now - item.lastUsedAt >= IDLE_MS) this.entries.delete(path2);
     }
-    if (!entry.refreshing && (nowMs ?? Date.now()) >= entry.expiresAt) {
-      entry.refreshing = true;
-      const capturedEntry = entry;
+    const entry = this.entries.get(key) ?? { snapshot: null, expiresAt: -Infinity, lastUsedAt: now };
+    entry.lastUsedAt = now;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    if (this.entries.size > MAX_CACHED_CWDS) {
+      for (const [path2, item] of this.entries) {
+        if (item.controller) continue;
+        this.entries.delete(path2);
+        break;
+      }
+    }
+    if (!entry.controller && now >= entry.expiresAt && activeRefreshes < MAX_REFRESHES) {
+      const controller = new AbortController();
+      entry.controller = controller;
+      activeRefreshes += 1;
       setImmediate(() => {
-        if (!this.disposed) void this.refresh(cwd, capturedEntry, nowMs);
+        void this.refresh(key, entry, controller.signal, nowMs);
       });
     }
     return entry.snapshot;
@@ -314,15 +564,13 @@ var GitCollector = class {
     for (const entry of this.entries.values()) entry.controller?.abort();
     this.entries.clear();
   }
-  async refresh(cwd, entry, nowMs) {
-    const controller = new AbortController();
-    entry.controller = controller;
+  async refresh(cwd, entry, signal, nowMs) {
     const run = async (...args) => {
       const { stdout } = await execFileAsync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], {
         cwd,
         windowsHide: true,
         timeout: this.timeoutMs,
-        signal: controller.signal,
+        signal,
         encoding: "utf8",
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" }
@@ -330,21 +578,21 @@ var GitCollector = class {
       return stdout;
     };
     try {
+      if (signal.aborted) return;
       const stdout = await run("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z");
       const status = parseGitPorcelainV2(stdout);
-      const [worktree, changes] = await Promise.all([
-        run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
-          const [gitDir, commonDir] = paths.trimEnd().split(/\r?\n/);
-          return Boolean(gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir));
-        }).catch(() => entry.snapshot?.worktree ?? false),
-        this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status).catch(() => ({ added: entry.snapshot?.added ?? 0, deleted: entry.snapshot?.deleted ?? 0 }))
-      ]);
-      if (!controller.signal.aborted) {
+      const worktree = await run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
+        const [gitDir, commonDir] = paths.trimEnd().split(/\r?\n/);
+        return Boolean(gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir));
+      }).catch(() => entry.snapshot?.worktree ?? false);
+      if (signal.aborted) return;
+      const changes = await this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status).catch(() => ({ added: entry.snapshot?.added ?? 0, deleted: entry.snapshot?.deleted ?? 0 }));
+      if (!signal.aborted) {
         entry.snapshot = { isRepo: true, ...status, ...changes, worktree, updatedAt: nowMs ?? Date.now() };
       }
     } catch (error2) {
       const failure = error2;
-      if (!controller.signal.aborted && (!entry.snapshot || failure.code === "ENOENT" || failure.stderr?.includes("not a git repository"))) {
+      if (!signal.aborted && (!entry.snapshot || failure.code === "ENOENT" || failure.stderr?.includes("not a git repository"))) {
         entry.snapshot = {
           isRepo: false,
           ...EMPTY_STATUS,
@@ -357,32 +605,33 @@ var GitCollector = class {
     } finally {
       entry.expiresAt = (nowMs ?? Date.now()) + this.ttlMs;
       entry.controller = void 0;
-      entry.refreshing = false;
+      activeRefreshes -= 1;
     }
   }
   async collectChanges(run, unborn, status) {
     if (!status.dirty && !status.staged) return { added: 0, deleted: 0 };
     const diff = ["diff", "--no-ext-diff", "--no-textconv", "--shortstat"];
     if (!unborn) return parseGitShortStat(await run(...diff, "HEAD", "--"));
-    const [staged, unstaged] = await Promise.all([
-      status.staged ? run(...diff, "--cached", "--").then(parseGitShortStat) : { added: 0, deleted: 0 },
-      status.dirty ? run(...diff, "--").then(parseGitShortStat) : { added: 0, deleted: 0 }
-    ]);
+    const staged = status.staged ? parseGitShortStat(await run(...diff, "--cached", "--")) : { added: 0, deleted: 0 };
+    const unstaged = status.dirty ? parseGitShortStat(await run(...diff, "--")) : { added: 0, deleted: 0 };
     return { added: staged.added + unstaged.added, deleted: staged.deleted + unstaged.deleted };
   }
 };
 
 // src/collectors/ledger.ts
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync as readFileSync2, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync as readFileSync3, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { basename, dirname, join as join2, resolve as resolve2 } from "node:path";
+import { homedir as homedir3 } from "node:os";
+import { basename, dirname, join as join3, resolve as resolve2 } from "node:path";
 var WRITE_DELAY_MS = 150;
 var REFRESH_INTERVAL_MS = 4e3;
 var STALE_LOCK_MS = 6e4;
+var HISTORY_DAYS = 30;
+var MAX_INACTIVE_BASELINES = 2048;
+var DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
 function getLedgerPath() {
-  return process.env.CODEX_COMETIX_LEDGER || join2(homedir2(), ".codex", "cometix-ledger.json");
+  return process.env.CODEX_COMETIX_LEDGER || join3(process.env.CODEX_HOME || join3(homedir3(), ".codex"), "cometix-ledger.json");
 }
 function localDateKey(nowMs = Date.now()) {
   const timestamp = new Date(nowMs);
@@ -395,24 +644,27 @@ function localDateKey(nowMs = Date.now()) {
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-function decodeLedger(text) {
-  const days = /* @__PURE__ */ new Map();
-  let data;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    return days;
-  }
-  if (!isObject(data)) return days;
-  for (const [day, entries] of Object.entries(data)) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !isObject(entries)) continue;
-    const threads = /* @__PURE__ */ new Map();
-    for (const [thread, cost] of Object.entries(entries)) {
-      if (thread && typeof cost === "number" && Number.isFinite(cost) && cost > 0) threads.set(thread, cost);
-    }
-    if (threads.size) days.set(day, threads);
-  }
-  return days;
+function isAmount(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function decodeCheckpoint(value) {
+  if (isAmount(value)) return { legacy: value };
+  if (!isObject(value)) return void 0;
+  const native = isAmount(value.native) ? value.native : void 0;
+  const estimated = isAmount(value.estimated) ? value.estimated : void 0;
+  const legacy = isAmount(value.legacy) ? value.legacy : void 0;
+  return native === void 0 && estimated === void 0 && legacy === void 0 ? void 0 : { native, estimated, legacy };
+}
+function higher(a, b) {
+  return a === void 0 ? b : b === void 0 ? a : Math.max(a, b);
+}
+function mergeAmounts(previous, incoming) {
+  if (!previous) return incoming;
+  const native = higher(previous.native, incoming.native);
+  const estimated = higher(previous.estimated, incoming.estimated);
+  const legacy = higher(previous.legacy, incoming.legacy);
+  if (native === previous.native && estimated === previous.estimated && legacy === previous.legacy) return previous;
+  return { native, estimated, legacy };
 }
 function codeOf(error2) {
   return error2?.code;
@@ -445,6 +697,8 @@ var CostLedger = class {
   lockPath;
   pendingPrefix;
   days = /* @__PURE__ */ new Map();
+  baselines = /* @__PURE__ */ new Map();
+  retainedFrom = "";
   total;
   revision = 0;
   savedRevision = 0;
@@ -460,8 +714,8 @@ var CostLedger = class {
       this.mergeFromDiskSync();
     });
   }
-  record(threadId, sessionCostUsd, nowMs = Date.now()) {
-    if (threadId && Number.isFinite(sessionCostUsd) && sessionCostUsd > 0 && this.setCheckpoint(localDateKey(nowMs), threadId, sessionCostUsd)) {
+  record(threadId, sessionCostUsd, source = "native", nowMs = Date.now()) {
+    if (threadId && isAmount(sessionCostUsd) && this.setCheckpoint(localDateKey(nowMs), threadId, { [source]: sessionCostUsd })) {
       this.revision += 1;
       this.scheduleWrite();
     }
@@ -476,17 +730,28 @@ var CostLedger = class {
     }
     const day = localDateKey(nowMs);
     if (day === this.total?.day) return this.total.cost;
+    this.compactHistory(nowMs);
     const previous = /* @__PURE__ */ new Map();
     const today = this.days.get(day);
     let cost = 0;
     if (today) {
       for (const [pastDay, threads] of this.days) {
         if (pastDay >= day) continue;
-        for (const [thread, amount] of threads) {
-          if (today.has(thread) && amount > (previous.get(thread) ?? 0)) previous.set(thread, amount);
+        for (const [thread, amounts] of threads) {
+          if (today.has(thread)) previous.set(thread, mergeAmounts(previous.get(thread), amounts));
         }
       }
-      for (const [thread, amount] of today) cost += Math.max(0, amount - (previous.get(thread) ?? 0));
+      for (const [thread, amounts] of today) {
+        const earlier = mergeAmounts(this.baselines.get(thread)?.amounts, previous.get(thread) ?? {});
+        if (amounts.native !== void 0) {
+          const legacy = earlier.legacy ?? 0;
+          const baseline = earlier.native ?? (legacy <= amounts.native ? legacy : 0);
+          cost += Math.max(0, amounts.native - baseline);
+        } else if (earlier.native === void 0) {
+          const cumulative = higher(amounts.estimated, amounts.legacy) ?? 0;
+          cost += Math.max(0, cumulative - (higher(earlier.estimated, earlier.legacy) ?? 0));
+        }
+      }
     }
     this.total = { day, cost };
     return cost;
@@ -520,29 +785,107 @@ var CostLedger = class {
       if (locked) quiet(() => rmdirSync(this.lockPath));
     }
   }
-  setCheckpoint(day, thread, cost) {
+  setCheckpoint(day, thread, incoming) {
+    if (day < this.retainedFrom) return this.setBaseline(thread, day, incoming);
     let threads = this.days.get(day);
     if (!threads) {
       threads = /* @__PURE__ */ new Map();
       this.days.set(day, threads);
     }
-    if (cost <= (threads.get(thread) ?? 0)) return false;
-    threads.set(thread, cost);
+    const previous = threads.get(thread);
+    const amounts = mergeAmounts(previous, incoming);
+    if (amounts === previous) return false;
+    threads.set(thread, amounts);
     this.total = void 0;
     return true;
   }
+  setBaseline(thread, day, incoming) {
+    const previous = this.baselines.get(thread);
+    const amounts = mergeAmounts(previous?.amounts, incoming);
+    const lastDay = previous && previous.lastDay > day ? previous.lastDay : day;
+    if (previous && amounts === previous.amounts && lastDay === previous.lastDay) return false;
+    this.baselines.set(thread, { lastDay, amounts });
+    this.total = void 0;
+    return true;
+  }
+  foldHistory() {
+    let changed = false;
+    for (const [day, threads] of this.days) {
+      if (day >= this.retainedFrom) continue;
+      for (const [thread, amounts] of threads) this.setBaseline(thread, day, amounts);
+      this.days.delete(day);
+      changed = true;
+    }
+    if (changed) this.total = void 0;
+    return changed;
+  }
+  trimInactiveBaselines() {
+    if (this.baselines.size <= MAX_INACTIVE_BASELINES) return false;
+    const active = /* @__PURE__ */ new Set();
+    for (const threads of this.days.values()) {
+      for (const thread of threads.keys()) active.add(thread);
+    }
+    const inactive = [...this.baselines].filter(([thread]) => !active.has(thread));
+    const excess = inactive.length - MAX_INACTIVE_BASELINES;
+    if (excess <= 0) return false;
+    inactive.sort((a, b) => a[1].lastDay.localeCompare(b[1].lastDay) || a[0].localeCompare(b[0]));
+    for (const [thread] of inactive.slice(0, excess)) this.baselines.delete(thread);
+    this.total = void 0;
+    return true;
+  }
+  compactHistory(nowMs) {
+    const date = new Date(nowMs);
+    date.setDate(date.getDate() - (HISTORY_DAYS - 1));
+    const retainedFrom = localDateKey(date.getTime());
+    if (retainedFrom <= this.retainedFrom) return;
+    this.retainedFrom = retainedFrom;
+    const folded = this.foldHistory();
+    if (this.trimInactiveBaselines() || folded) {
+      this.revision += 1;
+      this.scheduleWrite();
+    }
+  }
   merge(text) {
-    for (const [day, threads] of decodeLedger(text)) {
-      for (const [thread, cost] of threads) this.setCheckpoint(day, thread, cost);
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!isObject(data)) return;
+    let days = data;
+    if (data.version === 2) {
+      const { retainedFrom, baselines } = data;
+      if (typeof retainedFrom === "string" && DAY_KEY.test(retainedFrom) && retainedFrom > this.retainedFrom) {
+        this.retainedFrom = retainedFrom;
+        this.foldHistory();
+      }
+      if (isObject(baselines)) {
+        for (const [thread, baseline] of Object.entries(baselines)) {
+          if (!thread || !isObject(baseline) || typeof baseline.lastDay !== "string" || !DAY_KEY.test(baseline.lastDay) || baseline.lastDay >= this.retainedFrom) continue;
+          const amounts = decodeCheckpoint(baseline.amounts);
+          if (amounts) this.setBaseline(thread, baseline.lastDay, amounts);
+        }
+      }
+      days = data.days;
+    }
+    if (!isObject(days)) return;
+    for (const [day, threads] of Object.entries(days)) {
+      if (!DAY_KEY.test(day) || !isObject(threads)) continue;
+      for (const [thread, value] of Object.entries(threads)) {
+        const amounts = decodeCheckpoint(value);
+        if (thread && amounts) this.setCheckpoint(day, thread, amounts);
+      }
     }
   }
   pendingFiles(names) {
-    return names.filter((name) => name.startsWith(this.pendingPrefix) && /^\d+-[0-9a-f-]{36}\.pending$/.test(name.slice(this.pendingPrefix.length))).map((name) => join2(this.directory, name));
+    return names.filter((name) => name.startsWith(this.pendingPrefix) && /^\d+-[0-9a-f-]{36}\.pending$/.test(name.slice(this.pendingPrefix.length))).map((name) => join3(this.directory, name));
   }
   mergeFromDiskSync() {
     const pending = this.pendingFiles(readOptional(() => readdirSync(this.directory), []));
-    for (const path2 of pending) this.merge(readOptional(() => readFileSync2(path2, "utf8"), ""));
-    this.merge(readOptional(() => readFileSync2(this.filePath, "utf8"), ""));
+    for (const path2 of pending) this.merge(readOptional(() => readFileSync3(path2, "utf8"), ""));
+    this.merge(readOptional(() => readFileSync3(this.filePath, "utf8"), ""));
+    this.trimInactiveBaselines();
     this.lastDiskRead = Date.now();
     return pending;
   }
@@ -551,13 +894,18 @@ var CostLedger = class {
     const records = await Promise.all(pending.map((path2) => readOptionalAsync(() => readFile(path2, "utf8"), "")));
     for (const record2 of records) this.merge(record2);
     this.merge(await readOptionalAsync(() => readFile(this.filePath, "utf8"), ""));
+    this.trimInactiveBaselines();
     this.lastDiskRead = Date.now();
     return pending;
   }
   serialize() {
-    const entries = Array.from(this.days, ([day, threads]) => [day, Object.fromEntries(threads)]);
-    return `${JSON.stringify(Object.fromEntries(entries))}
-`;
+    const days = Object.fromEntries(Array.from(this.days, ([day, threads]) => [day, Object.fromEntries(threads)]));
+    return JSON.stringify({
+      version: 2,
+      retainedFrom: this.retainedFrom,
+      baselines: Object.fromEntries(this.baselines),
+      days
+    }) + "\n";
   }
   scheduleWrite() {
     if (this.writing || this.timer || this.savedRevision === this.revision) return;
@@ -603,189 +951,11 @@ var CostLedger = class {
   }
 };
 
-// src/config/models-cache.ts
-import { readFileSync as readFileSync3, statSync as statSync2 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { join as join3 } from "node:path";
-function normalizeModelKey(value) {
-  return value.trim().toLowerCase().replace(/[\s_]+/g, "-").replace(/(claude-(?:opus|sonnet|haiku)-\d+)\.(?=\d)/g, "$1-");
-}
-function isNonNegNum(v) {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0;
-}
-function extractPriceRate(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
-  const obj = raw;
-  if (isNonNegNum(obj.inputPerMillion) && isNonNegNum(obj.cachedInputPerMillion) && isNonNegNum(obj.outputPerMillion)) {
-    return {
-      inputPerMillion: obj.inputPerMillion,
-      cachedInputPerMillion: obj.cachedInputPerMillion,
-      outputPerMillion: obj.outputPerMillion
-    };
-  }
-  const input = obj.input_per_million ?? obj.input_cost_per_million ?? obj.in;
-  const cached = obj.cached_input_per_million ?? obj.cache_read_per_million ?? obj.cache ?? input;
-  const output = obj.output_per_million ?? obj.output_cost_per_million ?? obj.out;
-  if (isNonNegNum(input) && isNonNegNum(cached) && isNonNegNum(output)) {
-    return {
-      inputPerMillion: input,
-      cachedInputPerMillion: cached,
-      outputPerMillion: output
-    };
-  }
-  return void 0;
-}
-function parsePriceTiers(entry) {
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
-  const obj = entry;
-  const direct = extractPriceRate(obj);
-  if (direct) return [{ untilDate: null, rate: direct }];
-  const tiers = [];
-  if (Array.isArray(obj.t)) {
-    for (const tier of obj.t) {
-      if (!Array.isArray(tier) || tier.length < 2) continue;
-      const [untilDate, rawRates] = tier;
-      const rate2 = extractPriceRate(rawRates);
-      if (rate2 && (untilDate === null || typeof untilDate === "string")) {
-        tiers.push({ untilDate, rate: rate2 });
-      }
-    }
-  }
-  return tiers;
-}
-function pricingDateKey(nowMs) {
-  const shifted = new Date(nowMs - 8 * 60 * 60 * 1e3);
-  const valid = Number.isNaN(shifted.getTime()) ? /* @__PURE__ */ new Date() : shifted;
-  return valid.toISOString().slice(0, 10);
-}
-function codexHomeDir() {
-  return process.env.CODEX_HOME || join3(homedir3(), ".codex");
-}
-function getCodexModelsCachePath() {
-  return process.env.CODEX_MODELS_CACHE_PATH || join3(codexHomeDir(), "models_cache.json");
-}
-function getExternalPricesPath() {
-  return process.env.CODEX_COMETIX_PRICES || join3(codexHomeDir(), "cometix-prices.json");
-}
-var LocalModelsRegistry = class {
-  modelsCachePath;
-  externalPricesPath;
-  modelsCacheVer;
-  externalPricesVer;
-  cachedModels = /* @__PURE__ */ new Map();
-  externalPriceTiers = /* @__PURE__ */ new Map();
-  constructor(options = {}) {
-    this.modelsCachePath = options.modelsCachePath;
-    this.externalPricesPath = options.externalPricesPath;
-  }
-  resolveModelsPath() {
-    return this.modelsCachePath ?? getCodexModelsCachePath();
-  }
-  resolvePricesPath() {
-    return this.externalPricesPath ?? getExternalPricesPath();
-  }
-  refreshModelsCache() {
-    const filePath = this.resolveModelsPath();
-    try {
-      const stat2 = statSync2(filePath, { bigint: true, throwIfNoEntry: false });
-      if (!stat2?.isFile()) {
-        this.modelsCacheVer = void 0;
-        this.cachedModels.clear();
-        return;
-      }
-      const ver = `${filePath}:${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
-      if (ver === this.modelsCacheVer) return;
-      const parsed = JSON.parse(readFileSync3(filePath, "utf8").replace(/^\uFEFF/, ""));
-      const next = /* @__PURE__ */ new Map();
-      if (Array.isArray(parsed?.models)) {
-        for (const item of parsed.models) {
-          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-          const m = item;
-          const slug = typeof m.slug === "string" ? m.slug.trim() : "";
-          if (!slug) continue;
-          const displayName = typeof m.display_name === "string" ? m.display_name.trim() : void 0;
-          const contextWindow = typeof m.context_window === "number" && Number.isFinite(m.context_window) && m.context_window > 0 ? m.context_window : void 0;
-          const effectiveContextWindowPercent = typeof m.effective_context_window_percent === "number" && Number.isFinite(m.effective_context_window_percent) ? m.effective_context_window_percent : void 0;
-          const pricing = extractPriceRate(m.pricing ?? m.cost ?? m.billing);
-          const meta = {
-            slug,
-            displayName,
-            contextWindow,
-            effectiveContextWindowPercent,
-            pricing
-          };
-          next.set(normalizeModelKey(slug), meta);
-          if (displayName) {
-            next.set(normalizeModelKey(displayName), meta);
-          }
-        }
-      }
-      this.cachedModels = next;
-      this.modelsCacheVer = ver;
-    } catch {
-    }
-  }
-  refreshExternalPrices() {
-    const filePath = this.resolvePricesPath();
-    try {
-      const stat2 = statSync2(filePath, { bigint: true, throwIfNoEntry: false });
-      if (!stat2?.isFile()) {
-        this.externalPricesVer = void 0;
-        this.externalPriceTiers.clear();
-        return;
-      }
-      const ver = `${filePath}:${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
-      if (ver === this.externalPricesVer) return;
-      const parsed = JSON.parse(readFileSync3(filePath, "utf8").replace(/^\uFEFF/, ""));
-      const sourceMap = parsed && typeof parsed.models === "object" && parsed.models !== null && !Array.isArray(parsed.models) ? parsed.models : parsed;
-      const next = /* @__PURE__ */ new Map();
-      for (const [key, val] of Object.entries(sourceMap ?? {})) {
-        const tiers = parsePriceTiers(val);
-        if (tiers.length > 0) {
-          next.set(normalizeModelKey(key), tiers);
-        }
-      }
-      this.externalPriceTiers = next;
-      this.externalPricesVer = ver;
-    } catch {
-    }
-  }
-  resolveModelMetadata(modelId, displayName) {
-    this.refreshModelsCache();
-    for (const candidate of [modelId, displayName]) {
-      if (!candidate) continue;
-      const exact = this.cachedModels.get(normalizeModelKey(candidate));
-      if (exact) return exact;
-    }
-    return null;
-  }
-  getMergedPricingOverrides(userOverrides, nowMs = Date.now()) {
-    this.refreshModelsCache();
-    this.refreshExternalPrices();
-    const merged = {};
-    for (const [key, meta] of this.cachedModels.entries()) {
-      if (meta.pricing) merged[key] = meta.pricing;
-    }
-    const todayKey = pricingDateKey(nowMs);
-    for (const [key, tiers] of this.externalPriceTiers.entries()) {
-      const active = tiers.find((t) => t.untilDate === null || todayKey < t.untilDate);
-      if (active) merged[key] = active.rate;
-    }
-    if (userOverrides) {
-      for (const [rawKey, rate2] of Object.entries(userOverrides)) {
-        const norm = normalizeModelKey(rawKey);
-        if (norm) merged[norm] = rate2;
-      }
-    }
-    return merged;
-  }
-};
-
 // src/collectors/session-tracker.ts
 var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 var DAY_MS = 24 * 60 * 60 * 1e3;
-var MAX_SAMPLES = 8;
-var TPS_SAMPLE_WEIGHT = 0.35;
+var THREAD_IDLE_MS = 2 * 60 * 60 * 1e3;
+var MAX_THREADS = 128;
 function clamp(value, max) {
   return Math.min(max, Math.max(0, value));
 }
@@ -800,13 +970,16 @@ function formatResetTime(resetsAtSec, nowMs) {
   const time = `${hour}:${minute}`;
   return Math.abs(date.getTime() - nowMs) <= DAY_MS ? time : `${WEEKDAYS[date.getDay()]} ${time}`;
 }
-function computePaceDeltaPct(usedPct, windowMinutes, resetsAtSec, nowMs) {
-  if (windowMinutes === null || windowMinutes <= 0 || !Number.isFinite(windowMinutes) || resetsAtSec === null || !Number.isFinite(resetsAtSec) || !Number.isFinite(nowMs) || !Number.isFinite(usedPct)) {
+function computeElapsedPct(windowMinutes, resetsAtSec, nowMs) {
+  const windowSec = (windowMinutes ?? 0) * 60;
+  if (!Number.isFinite(windowSec) || windowSec <= 0 || resetsAtSec === null || !Number.isFinite(resetsAtSec) || !Number.isFinite(nowMs)) {
     return null;
   }
-  const windowSec = windowMinutes * 60;
-  const elapsed = clamp((windowSec - (resetsAtSec - nowMs / 1e3)) / windowSec, 1);
-  return Math.round(usedPct - elapsed * 100);
+  const elapsedSec = windowSec - (resetsAtSec - nowMs / 1e3);
+  return clamp(elapsedSec / windowSec, 1) * 100;
+}
+function paceDelta(usedPct, elapsedPct) {
+  return elapsedPct === null || !Number.isFinite(usedPct) ? null : Math.round(usedPct - elapsedPct) || 0;
 }
 function quotaWindows(snapshot, nowMs) {
   const metrics = [];
@@ -819,14 +992,16 @@ function quotaWindows(snapshot, nowMs) {
     const reset = counter(window.resets_at);
     const resetText = reset === null ? null : formatResetTime(reset, nowMs) || null;
     const resetsAt = resetText === null ? null : reset;
+    const elapsedPct = computeElapsedPct(minutes, resetsAt, nowMs);
     metrics.push({
       label,
       usedPct,
       remainingPct: 100 - usedPct,
+      elapsedPct,
       windowMinutes: minutes,
       resetsAt,
       resetText,
-      paceDeltaPct: computePaceDeltaPct(usedPct, minutes, resetsAt, nowMs)
+      paceDeltaPct: paceDelta(usedPct, elapsedPct)
     });
   }
   if (metrics[0]?.label === "7d" && metrics.length === 2) metrics.reverse();
@@ -844,33 +1019,6 @@ function selectQuotas(snapshots, nowMs) {
   }
   return fallback;
 }
-function updateTiming(metrics, active, outputTokens, nowMs) {
-  const sample = metrics.outputSample;
-  if (!active) {
-    metrics.turnStartedAt = null;
-    metrics.outputSample = null;
-    metrics.outputTps = null;
-  } else {
-    metrics.turnStartedAt ??= nowMs;
-    if (outputTokens === null) {
-      metrics.outputSample = null;
-      metrics.outputTps = null;
-    } else if (!sample || outputTokens < sample.tokens || nowMs < sample.nowMs) {
-      metrics.outputSample = { tokens: outputTokens, nowMs };
-      metrics.outputTps = null;
-    } else if (nowMs > sample.nowMs) {
-      const currentTps = (outputTokens - sample.tokens) * 1e3 / (nowMs - sample.nowMs);
-      const previousTps = metrics.outputTps;
-      metrics.outputTps = previousTps === null ? currentTps : previousTps + (currentTps - previousTps) * TPS_SAMPLE_WEIGHT;
-      metrics.outputSample = { tokens: outputTokens, nowMs };
-    }
-  }
-  return {
-    turnElapsedSec: metrics.turnStartedAt === null ? null : Math.max(0, (nowMs - metrics.turnStartedAt) / 1e3),
-    sessionElapsedSec: Math.max(0, (nowMs - metrics.startedAt) / 1e3),
-    outputTps: metrics.outputTps
-  };
-}
 var SessionTracker = class {
   git;
   ledger;
@@ -882,68 +1030,68 @@ var SessionTracker = class {
     this.ledger = options.ledger ?? new CostLedger();
     this.modelsRegistry = options.modelsRegistry ?? new LocalModelsRegistry();
   }
-  buildRenderContext(state, config, variant, nowMs = Date.now()) {
+  buildRenderContext(state, config, nowMs = Date.now()) {
     const thread = state.thread;
     const threadId = typeof thread?.id === "string" ? thread.id : "";
-    let metrics = this.threads.get(threadId);
-    if (threadId && !metrics) {
-      metrics = { startedAt: nowMs, turnStartedAt: null, outputSample: null, outputTps: null, samples: [], tick: 0 };
-      this.threads.set(threadId, metrics);
-    }
-    const cachedModel = this.modelsRegistry.resolveModelMetadata(thread?.model?.id, thread?.model?.display_name);
+    const metrics = this.observeThread(threadId, nowMs);
+    const usage = thread?.usage?.total;
+    const nativeCost = counter(thread?.usage?.cost?.total_cost_usd);
+    const { model, price } = this.modelsRegistry.resolveForRender(
+      thread?.model?.id,
+      thread?.model?.display_name,
+      nativeCost === null && usage ? { overrides: config.pricingOverrides, nowMs } : void 0
+    );
+    const sessionUsd = nativeCost ?? estimateTokenCostUsd(usage, price);
+    const estimated = sessionUsd !== null && nativeCost === null;
+    const today = sessionUsd === null ? this.ledger.getTodayTotal(nowMs) : this.ledger.record(threadId, sessionUsd, estimated ? "estimated" : "native", nowMs);
     const context = thread?.usage?.context;
     const usedTokens = counter(context?.used_tokens);
-    const windowSize = counter(context?.context_window_size) ?? counter(cachedModel?.contextWindow);
+    const windowSize = counter(context?.context_window_size) || counter(model?.contextWindow) || null;
     const tokenPct = windowSize && usedTokens !== null ? usedTokens / windowSize * 100 : null;
     const reportedPct = context?.used_percentage;
     const pct = typeof reportedPct === "number" && Number.isFinite(reportedPct) ? reportedPct : tokenPct;
     const usedPct = pct === null ? null : clamp(pct, 100);
-    let deltaTokens = null;
-    if (metrics && usedTokens !== null) {
-      const previous = metrics.samples.at(-1);
-      if (previous !== void 0) deltaTokens = usedTokens - previous;
-      if (usedTokens !== previous) {
-        metrics.samples.push(usedTokens);
-        if (metrics.samples.length > MAX_SAMPLES) metrics.samples.shift();
-      }
-    }
-    const usage = thread?.usage?.total;
     const totalInputTokens = counter(usage?.total_input_tokens) ?? 0;
     const cachedTokens = counter(usage?.cache_read_input_tokens) ?? 0;
     const hitPct = totalInputTokens > 0 ? Math.round(clamp(cachedTokens / totalInputTokens * 100, 100)) : null;
-    const nativeCost = counter(thread?.usage?.cost?.total_cost_usd);
-    const mergedPricing = this.modelsRegistry.getMergedPricingOverrides(config.pricingOverrides, nowMs);
-    const sessionUsd = nativeCost ?? (usage ? estimateTokenCostUsd(
-      usage,
-      resolveModelPrice(thread?.model?.id, thread?.model?.display_name, mergedPricing)
-    ) : null);
-    const cost = sessionUsd === null ? null : {
-      sessionUsd,
-      todayUsd: this.ledger.record(threadId, sessionUsd, nowMs),
-      estimated: nativeCost === null
-    };
     const runState = thread?.agent?.state;
-    const timing = metrics ? updateTiming(metrics, runState === "working" || runState === "thinking", counter(usage?.output_tokens), nowMs) : { turnElapsedSec: null, sessionElapsedSec: 0, outputTps: null };
+    if (metrics) {
+      const active = runState === "working" || runState === "thinking";
+      metrics.turnStartedAt = active ? metrics.turnStartedAt ?? nowMs : null;
+    }
+    const turnStartedAt = metrics?.turnStartedAt ?? null;
     return {
       state,
       config,
-      variant,
       nowMs,
       git: config.modules.git ? this.git.get(thread?.workspace?.cwd, nowMs) : null,
       context: {
         usedPct,
         remainingPct: usedPct === null ? null : 100 - usedPct,
         usedTokens,
-        windowSize,
-        sparklineSamples: metrics ? [...metrics.samples] : [],
-        deltaTokens
+        windowSize
       },
       cache: { hitPct, cachedTokens, totalInputTokens },
       quotas: selectQuotas(state.account?.rate_limits, nowMs),
-      cost,
-      timing,
+      cost: { sessionUsd, todayUsd: today > 0 ? today : null, estimated },
+      timing: {
+        turnElapsedSec: turnStartedAt === null ? null : Math.max(0, nowMs - turnStartedAt) / 1e3,
+        sessionElapsedSec: metrics ? Math.max(0, nowMs - metrics.startedAt) / 1e3 : 0
+      },
       animationTick: metrics ? ++metrics.tick : ++this.noThreadTick
     };
+  }
+  observeThread(threadId, nowMs) {
+    for (const [id, metrics2] of this.threads) {
+      if (nowMs - metrics2.lastSeenAt >= THREAD_IDLE_MS) this.threads.delete(id);
+    }
+    if (!threadId) return void 0;
+    const metrics = this.threads.get(threadId) ?? { startedAt: nowMs, turnStartedAt: null, lastSeenAt: nowMs, tick: 0 };
+    metrics.lastSeenAt = nowMs;
+    this.threads.delete(threadId);
+    this.threads.set(threadId, metrics);
+    if (this.threads.size > MAX_THREADS) this.threads.delete(this.threads.keys().next().value);
+    return metrics;
   }
   dispose() {
     this.git.dispose();
@@ -952,993 +1100,476 @@ var SessionTracker = class {
   }
 };
 
-// src/protocol/types.ts
-var CODEX_LIMITS = {
-  MAX_JSON_BYTES: 64 * 1024,
-  MAX_TEXT_BYTES: 16 * 1024,
-  MAX_NODES: 256,
-  MAX_DEPTH: 16
-};
-var ENTRYPOINTS = {
-  SERVER_NAME: "codex-cometix",
-  STANDARD_TOOL: "statusline",
-  STANDARD_TITLE: "Cometix Studio \xB7 \u53CC\u884C\u4EEA\u8868\u76D8",
-  STANDARD_URI: "ui://codex-cometix/standard",
-  WHALE_TOOL: "statusline-whale",
-  WHALE_TITLE: "Cometix Studio \xB7 DS\u5927\u80A5\u9C7C\u70ED\u821E\u7248",
-  WHALE_URI: "ui://codex-cometix/whale"
-};
-function inspectUiTree(tree) {
-  const json = JSON.stringify(tree);
-  const jsonBytes = Buffer.byteLength(json, "utf8");
-  if (tree === null) {
-    return { nodes: 0, maxDepth: 0, textBytes: 0, jsonBytes, valid: true };
-  }
-  let nodes = 0;
-  let maxDepth = 0;
-  let textBytes = 0;
-  const stack = [{ node: tree, depth: 0 }];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    nodes += 1;
-    if (current.depth > maxDepth) maxDepth = current.depth;
-    if (typeof current.node === "string") {
-      textBytes += Buffer.byteLength(current.node, "utf8");
-      continue;
-    }
-    if (current.node.type === "row") {
-      const gap = current.node.props.gap;
-      if (!Number.isSafeInteger(gap) || gap < 0) {
-        return {
-          nodes,
-          maxDepth,
-          textBytes,
-          jsonBytes,
-          valid: false,
-          reason: `Invalid row gap: ${String(gap)}`
-        };
-      }
-    }
-    for (const child of current.node.children) {
-      if (child !== null) {
-        stack.push({ node: child, depth: current.depth + 1 });
-      }
-    }
-  }
-  if (jsonBytes > CODEX_LIMITS.MAX_JSON_BYTES) {
-    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `JSON ${jsonBytes}B > 64KiB` };
-  }
-  if (nodes > CODEX_LIMITS.MAX_NODES) {
-    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `Nodes ${nodes} > 256` };
-  }
-  if (maxDepth > CODEX_LIMITS.MAX_DEPTH) {
-    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `Depth ${maxDepth} > 16` };
-  }
-  if (textBytes > CODEX_LIMITS.MAX_TEXT_BYTES) {
-    return { nodes, maxDepth, textBytes, jsonBytes, valid: false, reason: `Text ${textBytes}B > 16KiB` };
-  }
-  return { nodes, maxDepth, textBytes, jsonBytes, valid: true };
-}
-
 // src/design/glyphs.ts
-var NERD_GLYPHS = {
-  model: "\uF135",
-  // fa-rocket (classic NF v2/v3 core, 100% present in Maple Mono NF CN)
-  effort: "\uF0E7",
-  // fa-bolt
-  dir: "\u{F024B}",
-  // md-folder (verified rendered in Maple Mono NF CN)
-  git: "\u{F02A2}",
-  // md-git
-  gitClean: "\u2713",
-  gitDirty: "\u25CF",
-  gitStaged: "+",
-  gitUntracked: "?",
-  ahead: "\u2191",
-  behind: "\u2193",
-  cache: "\uF1C0",
-  // fa-database
-  quota5h: "\u{F0520}",
-  // md-timer-outline
-  quota7d: "\uF073",
-  // fa-calendar
-  cost: "\uF0D6",
-  // fa-money (classic NF core, avoids double '$' next to $0.42)
-  today: "\u2211",
-  timer: "\uF017",
-  // fa-clock-o (classic NF core)
-  speed: "\uF0E4",
-  // fa-tachometer (classic NF core)
-  sep: "\u2502",
-  dot: "\xB7",
-  pillLeft: "\uE0B6",
-  // 
-  pillRight: "\uE0B4",
-  // 
-  paceFast: "\u21E1",
-  paceSlow: "\u21E3",
-  paceEven: "\u2248",
-  stateReady: "\u25CF",
-  stateWorking: ["\u280B", "\u2819", "\u2838", "\u2834", "\u2826", "\u2807"],
-  stateThinking: ["\u2726", "\u2727", "\u2736", "\u2727"],
-  stateWaiting: "\u25CC",
-  stateStarting: "\u25E6",
-  barFrameLeft: "\u2595",
-  barFrameRight: "\u258F",
-  barFull: "\u2588",
-  barPartials: ["\u258F", "\u258E", "\u258D", "\u258C", "\u258B", "\u258A", "\u2589"],
-  barEmpty: "\u2591",
-  contextRings: [
-    "\u{F0A9E}",
-    "\u{F0A9F}",
-    "\u{F0AA0}",
-    "\u{F0AA1}",
-    "\u{F0AA2}",
-    "\u{F0AA3}",
-    "\u{F0AA4}",
-    "\u{F0AA5}"
-  ],
-  sparkLevels: ["\u2581", "\u2582", "\u2583", "\u2584", "\u2585", "\u2586", "\u2587", "\u2588"]
-};
-var UNICODE_GLYPHS = {
-  model: "\u25C6",
-  effort: "\u26A1",
-  dir: "\u25A3",
-  git: "\u2387",
-  gitClean: "\u2713",
-  gitDirty: "\u25CF",
-  gitStaged: "+",
-  gitUntracked: "?",
-  ahead: "\u2191",
-  behind: "\u2193",
-  cache: "\u2248",
-  quota5h: "\u25F7",
-  quota7d: "\u25F6",
-  cost: "$",
-  today: "\u2211",
-  timer: "\u23F1",
-  speed: "\xBB",
-  sep: "\u2502",
-  dot: "\xB7",
-  pillLeft: "",
-  pillRight: "",
-  paceFast: "\u21E1",
-  paceSlow: "\u21E3",
-  paceEven: "\u2248",
-  stateReady: "\u25CF",
-  stateWorking: ["\u25D0", "\u25D3", "\u25D1", "\u25D2"],
-  stateThinking: ["\u2726", "\u2727"],
-  stateWaiting: "\u25CC",
-  stateStarting: "\u25E6",
-  barFrameLeft: "\u2595",
-  barFrameRight: "\u258F",
-  barFull: "\u2588",
-  barPartials: ["\u258F", "\u258E", "\u258D", "\u258C", "\u258B", "\u258A", "\u2589"],
-  barEmpty: "\u2591",
-  contextRings: ["\u25CB", "\u25D4", "\u25D1", "\u25D5", "\u25CF"],
-  sparkLevels: ["\u2581", "\u2582", "\u2583", "\u2584", "\u2585", "\u2586", "\u2587", "\u2588"]
-};
-var ASCII_GLYPHS = {
-  model: "*",
-  effort: "",
-  dir: "dir",
-  git: "git",
-  gitClean: "ok",
-  gitDirty: "*",
-  gitStaged: "+",
-  gitUntracked: "?",
-  ahead: "^",
-  behind: "v",
-  cache: "cache",
-  quota5h: "5h",
-  quota7d: "7d",
-  cost: "$",
-  today: "day",
-  timer: "t",
-  speed: "",
-  sep: "|",
-  dot: ".",
-  pillLeft: "[",
-  pillRight: "]",
-  paceFast: "+",
-  paceSlow: "-",
-  paceEven: "=",
-  stateReady: "o",
-  stateWorking: ["|", "/", "-", "\\"],
-  stateThinking: ["*", "+"],
-  stateWaiting: ".",
-  stateStarting: ".",
-  barFrameLeft: "[",
-  barFrameRight: "]",
-  barFull: "=",
-  barPartials: [],
-  barEmpty: "-",
-  contextRings: [],
-  sparkLevels: ["_", ".", "-", "=", "^"]
+var NERD_GAUGE = [
+  "\u{F0A9E}",
+  "\u{F0A9F}",
+  "\u{F0AA0}",
+  "\u{F0AA1}",
+  "\u{F0AA2}",
+  "\u{F0AA3}",
+  "\u{F0AA4}",
+  "\u{F0AA5}"
+];
+var UNICODE_GAUGE = ["\u25CB", "\u25D4", "\u25D1", "\u25D5", "\u25CF"];
+var GLYPH_SETS = {
+  nerd: {
+    mode: "nerd",
+    sep: "\u2502",
+    dot: "\xB7",
+    worktree: "\uF1BB",
+    ahead: "\u2191",
+    behind: "\u2193",
+    dirty: "*",
+    barFull: "\u2588",
+    barEmpty: "\u2591",
+    paceCell: "\u2580",
+    paceFast: "\u21E1",
+    paceSlow: "\u21E3",
+    paceEven: "\xB1",
+    warnIcon: "\u26A0",
+    pillLeft: "\uE0B6",
+    pillRight: "\uE0B4",
+    powerlineRight: "\uE0B0",
+    powerlineLeft: "\uE0B2",
+    runState: {
+      starting: "\u2026",
+      ready: "\u25CF",
+      working: "\u2727",
+      waiting: "\u25CC",
+      thinking: "\u2727"
+    },
+    gaugeSteps: NERD_GAUGE
+  },
+  unicode: {
+    mode: "unicode",
+    sep: "\u2502",
+    dot: "\xB7",
+    worktree: "\u2442",
+    ahead: "\u2191",
+    behind: "\u2193",
+    dirty: "*",
+    barFull: "\u2588",
+    barEmpty: "\u2591",
+    paceCell: "\u2580",
+    paceFast: "\u21E1",
+    paceSlow: "\u21E3",
+    paceEven: "\xB1",
+    warnIcon: "\u26A0",
+    pillLeft: "\uE0B6",
+    pillRight: "\uE0B4",
+    powerlineRight: "\uE0B0",
+    powerlineLeft: "\uE0B2",
+    runState: {
+      starting: "\u2026",
+      ready: "\u25CF",
+      working: "\u2727",
+      waiting: "\u25CC",
+      thinking: "\u2727"
+    },
+    gaugeSteps: UNICODE_GAUGE
+  },
+  ascii: {
+    mode: "ascii",
+    sep: "|",
+    dot: ".",
+    worktree: "wt",
+    ahead: "+",
+    behind: "-",
+    dirty: "*",
+    barFull: "=",
+    barEmpty: "-",
+    paceCell: "=",
+    paceFast: "+",
+    paceSlow: "-",
+    paceEven: "",
+    warnIcon: "!",
+    pillLeft: "",
+    pillRight: "",
+    powerlineRight: "",
+    powerlineLeft: "",
+    runState: {
+      starting: "...",
+      ready: "*",
+      working: "~",
+      waiting: "?",
+      thinking: "~"
+    },
+    gaugeSteps: []
+  }
 };
 function getGlyphs(mode) {
-  switch (mode) {
-    case "nerd":
-      return NERD_GLYPHS;
-    case "unicode":
-      return UNICODE_GLYPHS;
-    case "ascii":
-      return ASCII_GLYPHS;
-  }
+  return GLYPH_SETS[mode] ?? GLYPH_SETS.nerd;
 }
-function buildProgressBar(pct, width2, glyphs) {
-  const safeWidth = Math.max(3, Math.min(24, Math.floor(width2)));
-  const clamped = Math.max(0, Math.min(100, pct));
-  const exactCells = clamped / 100 * safeWidth;
-  const fullCells = Math.floor(exactCells);
-  const remainder = exactCells - fullCells;
-  let filled = glyphs.barFull.repeat(fullCells);
-  let usedCells = fullCells;
-  if (usedCells < safeWidth) {
-    if (glyphs.barPartials.length > 0 && remainder > 0) {
-      const idx = Math.min(
-        glyphs.barPartials.length - 1,
-        Math.floor(remainder * glyphs.barPartials.length)
-      );
-      if (remainder >= 1 / (glyphs.barPartials.length + 1)) {
-        filled += glyphs.barPartials[idx];
-        usedCells += 1;
-      }
-    } else if (clamped > 0 && fullCells === 0 && glyphs.barPartials.length > 0) {
-      filled += glyphs.barPartials[0];
-      usedCells += 1;
-    }
-  }
-  const emptyCount = Math.max(0, safeWidth - usedCells);
-  const empty = glyphs.barEmpty.repeat(emptyCount);
-  return { filled, empty };
-}
-function pickContextRing(usedPct, glyphs) {
-  const rings = glyphs.contextRings;
-  if (rings.length === 0) return "";
-  const ratio = Math.max(0, Math.min(1, usedPct / 100));
-  const idx = Math.min(rings.length - 1, Math.floor(ratio * rings.length));
-  return rings[idx];
-}
-function buildSparkline(samples, glyphs) {
-  if (samples.length < 2) return "";
-  const levels = glyphs.sparkLevels;
-  const min = Math.min(...samples);
-  const max = Math.max(...samples);
-  const span2 = max - min;
-  return samples.map((v) => {
-    if (span2 <= 0) return levels[Math.floor(levels.length / 2)];
-    const norm = (v - min) / span2;
-    const idx = Math.min(levels.length - 1, Math.floor(norm * levels.length));
-    return levels[idx];
-  }).join("");
+function pickGaugeGlyph(percent, glyphs) {
+  const steps = glyphs.gaugeSteps;
+  if (steps.length === 0) return null;
+  const clamped = Math.min(100, Math.max(0, percent));
+  const idx = Math.min(steps.length - 1, Math.floor(clamped / 100 * steps.length));
+  return steps[idx];
 }
 
 // src/design/palettes.ts
-var WHALE_LIGHT = {
-  body: "#3B5BDB",
-  bodyDeep: "#2B44B8",
-  highlight: "#748FFC",
-  belly: "#F1F5FF",
-  outline: "#1B2559",
-  eye: "#111827",
-  blush: "#F06595",
-  tear: "#0CA6E9",
-  heart: "#E03131",
-  sparkle: "#D97706",
-  bubble: "#228BE6",
-  note: "#AE3EC9"
-};
-var WHALE_DARK = {
-  body: "#4D6BFE",
-  bodyDeep: "#3651D9",
-  highlight: "#8CA2FF",
-  belly: "#EDF2FF",
-  outline: "#18224D",
-  eye: "#0F172A",
-  blush: "#FF7AA2",
-  tear: "#38BDF8",
-  heart: "#FB7185",
-  sparkle: "#FBBF24",
-  bubble: "#7DD3FC",
-  note: "#E879F9"
-};
+function definePalette(id, light, [good, warn, crit, accent, muted, separator, ink, surface, onFill], [identity, workspace, vcs, context, quota, cost, cache, timing, system]) {
+  return {
+    id,
+    light,
+    good,
+    warn,
+    crit,
+    accent,
+    muted,
+    separator,
+    ink,
+    surface,
+    onFill,
+    categories: {
+      identity,
+      workspace,
+      vcs,
+      context,
+      quota,
+      cost,
+      cache,
+      timing,
+      system,
+      custom: accent
+    }
+  };
+}
 var PALETTES2 = {
-  /**
-   * Default — hand-crafted for warm parchment / Gruvbox Light (#fbf1c7) terminals.
-   * Inspired by Swiss editorial typography + tactile studio instrumentation.
-   */
-  "gruvbox-light": {
-    id: "gruvbox-light",
-    mode: "light",
-    badgeModelBg: "#3C3836",
-    badgeModelFg: "#FBF1C7",
-    badgeEffortFg: "#FABD2F",
-    pillBg: "#EBDBB2",
-    pillBgAlt: "#E4D3A8",
-    stateReadyBg: "#E3E8C8",
-    stateReadyFg: "#427B58",
-    stateWorkBg: "#F6DFB8",
-    stateWorkFg: "#AF3A03",
-    stateThinkBg: "#EAD8E2",
-    stateThinkFg: "#8F3F71",
-    stateWaitBg: "#F3E2B3",
-    stateWaitFg: "#B57614",
-    dir: "#B57614",
-    gitBranch: "#8F3F71",
-    gitClean: "#427B58",
-    gitDirty: "#AF3A03",
-    gitAheadBehind: "#076678",
-    gitAdd: "#79740E",
-    gitDel: "#9D0006",
-    ctxOk: "#076678",
-    ctxWarn: "#B57614",
-    ctxCrit: "#9D0006",
-    barTrack: "#D5C4A1",
-    sparkline: "#427B58",
-    cache: "#427B58",
-    quota5h: "#076678",
-    quota7d: "#8F3F71",
-    paceFast: "#AF3A03",
-    paceSlow: "#427B58",
-    paceEven: "#7C6F64",
-    cost: "#79740E",
-    costToday: "#9D5B10",
-    timing: "#665C54",
-    tps: "#076678",
-    sep: "#BDAE93",
-    muted: "#7C6F64",
-    text: "#3C3836",
-    whale: WHALE_LIGHT
-  },
-  "gruvbox-dark": {
-    id: "gruvbox-dark",
-    mode: "dark",
-    badgeModelBg: "#458588",
-    badgeModelFg: "#FBF1C7",
-    badgeEffortFg: "#FABD2F",
-    pillBg: "#3C3836",
-    pillBgAlt: "#504945",
-    stateReadyBg: "#343D2C",
-    stateReadyFg: "#B8BB26",
-    stateWorkBg: "#4D3422",
-    stateWorkFg: "#FE8019",
-    stateThinkBg: "#44303B",
-    stateThinkFg: "#D3869B",
-    stateWaitBg: "#4B3D24",
-    stateWaitFg: "#FABD2F",
-    dir: "#FABD2F",
-    gitBranch: "#D3869B",
-    gitClean: "#B8BB26",
-    gitDirty: "#FE8019",
-    gitAheadBehind: "#83A598",
-    gitAdd: "#B8BB26",
-    gitDel: "#FB4934",
-    ctxOk: "#83A598",
-    ctxWarn: "#FABD2F",
-    ctxCrit: "#FB4934",
-    barTrack: "#504945",
-    sparkline: "#8EC07C",
-    cache: "#8EC07C",
-    quota5h: "#83A598",
-    quota7d: "#D3869B",
-    paceFast: "#FE8019",
-    paceSlow: "#8EC07C",
-    paceEven: "#A89984",
-    cost: "#B8BB26",
-    costToday: "#FABD2F",
-    timing: "#BDAE93",
-    tps: "#83A598",
-    sep: "#665C54",
-    muted: "#A89984",
-    text: "#EBDBB2",
-    whale: WHALE_DARK
-  },
-  "catppuccin-latte": {
-    id: "catppuccin-latte",
-    mode: "light",
-    badgeModelBg: "#1E66F5",
-    badgeModelFg: "#EFF1F5",
-    badgeEffortFg: "#F9E2AF",
-    pillBg: "#E6E9EF",
-    pillBgAlt: "#DCE0E8",
-    stateReadyBg: "#DCEEE0",
-    stateReadyFg: "#40A02B",
-    stateWorkBg: "#FCE5D8",
-    stateWorkFg: "#FE640B",
-    stateThinkBg: "#ECE0F8",
-    stateThinkFg: "#8839EF",
-    stateWaitBg: "#F9ECD6",
-    stateWaitFg: "#DF8E1D",
-    dir: "#DF8E1D",
-    gitBranch: "#8839EF",
-    gitClean: "#40A02B",
-    gitDirty: "#FE640B",
-    gitAheadBehind: "#04A5E5",
-    gitAdd: "#40A02B",
-    gitDel: "#D20F39",
-    ctxOk: "#179299",
-    ctxWarn: "#DF8E1D",
-    ctxCrit: "#D20F39",
-    barTrack: "#CCD0DA",
-    sparkline: "#179299",
-    cache: "#40A02B",
-    quota5h: "#1E66F5",
-    quota7d: "#8839EF",
-    paceFast: "#FE640B",
-    paceSlow: "#40A02B",
-    paceEven: "#7C7F93",
-    cost: "#179299",
-    costToday: "#DF8E1D",
-    timing: "#6C6F85",
-    tps: "#1E66F5",
-    sep: "#BCC0CC",
-    muted: "#7C7F93",
-    text: "#4C4F69",
-    whale: WHALE_LIGHT
-  },
-  "catppuccin-mocha": {
-    id: "catppuccin-mocha",
-    mode: "dark",
-    badgeModelBg: "#313244",
-    badgeModelFg: "#89B4FA",
-    badgeEffortFg: "#F9E2AF",
-    pillBg: "#313244",
-    pillBgAlt: "#45475A",
-    stateReadyBg: "#263831",
-    stateReadyFg: "#A6E3A1",
-    stateWorkBg: "#3D2D27",
-    stateWorkFg: "#FAB387",
-    stateThinkBg: "#362B45",
-    stateThinkFg: "#CBA6F7",
-    stateWaitBg: "#3D3729",
-    stateWaitFg: "#F9E2AF",
-    dir: "#F9E2AF",
-    gitBranch: "#CBA6F7",
-    gitClean: "#A6E3A1",
-    gitDirty: "#FAB387",
-    gitAheadBehind: "#89DCEB",
-    gitAdd: "#A6E3A1",
-    gitDel: "#F38BA8",
-    ctxOk: "#94E2D5",
-    ctxWarn: "#F9E2AF",
-    ctxCrit: "#F38BA8",
-    barTrack: "#45475A",
-    sparkline: "#94E2D5",
-    cache: "#A6E3A1",
-    quota5h: "#89B4FA",
-    quota7d: "#CBA6F7",
-    paceFast: "#FAB387",
-    paceSlow: "#A6E3A1",
-    paceEven: "#9399B2",
-    cost: "#94E2D5",
-    costToday: "#F9E2AF",
-    timing: "#A6ADC8",
-    tps: "#89DCEB",
-    sep: "#585B70",
-    muted: "#9399B2",
-    text: "#CDD6F4",
-    whale: WHALE_DARK
-  },
-  "tokyo-night": {
-    id: "tokyo-night",
-    mode: "dark",
-    badgeModelBg: "#292E42",
-    badgeModelFg: "#7AA2F7",
-    badgeEffortFg: "#E0AF68",
-    pillBg: "#24283B",
-    pillBgAlt: "#2F3549",
-    stateReadyBg: "#223331",
-    stateReadyFg: "#9ECE6A",
-    stateWorkBg: "#3A2B24",
-    stateWorkFg: "#FF9E64",
-    stateThinkBg: "#2F2640",
-    stateThinkFg: "#BB9AF7",
-    stateWaitBg: "#383223",
-    stateWaitFg: "#E0AF68",
-    dir: "#E0AF68",
-    gitBranch: "#BB9AF7",
-    gitClean: "#9ECE6A",
-    gitDirty: "#FF9E64",
-    gitAheadBehind: "#7DCFFF",
-    gitAdd: "#9ECE6A",
-    gitDel: "#F7768E",
-    ctxOk: "#2AC3DE",
-    ctxWarn: "#E0AF68",
-    ctxCrit: "#F7768E",
-    barTrack: "#3B4261",
-    sparkline: "#73DACA",
-    cache: "#73DACA",
-    quota5h: "#7AA2F7",
-    quota7d: "#BB9AF7",
-    paceFast: "#FF9E64",
-    paceSlow: "#9ECE6A",
-    paceEven: "#787C99",
-    cost: "#73DACA",
-    costToday: "#E0AF68",
-    timing: "#9AA5CE",
-    tps: "#7DCFFF",
-    sep: "#414868",
-    muted: "#787C99",
-    text: "#C0CAF5",
-    whale: WHALE_DARK
-  },
-  "rose-pine": {
-    id: "rose-pine",
-    mode: "dark",
-    badgeModelBg: "#26233A",
-    badgeModelFg: "#EBBCBA",
-    badgeEffortFg: "#F6C177",
-    pillBg: "#26233A",
-    pillBgAlt: "#312E47",
-    stateReadyBg: "#22323A",
-    stateReadyFg: "#9CCFD8",
-    stateWorkBg: "#3B2832",
-    stateWorkFg: "#EB6F92",
-    stateThinkBg: "#312840",
-    stateThinkFg: "#C4A7E7",
-    stateWaitBg: "#393129",
-    stateWaitFg: "#F6C177",
-    dir: "#F6C177",
-    gitBranch: "#C4A7E7",
-    gitClean: "#9CCFD8",
-    gitDirty: "#EBBCBA",
-    gitAheadBehind: "#31748F",
-    gitAdd: "#9CCFD8",
-    gitDel: "#EB6F92",
-    ctxOk: "#9CCFD8",
-    ctxWarn: "#F6C177",
-    ctxCrit: "#EB6F92",
-    barTrack: "#403D52",
-    sparkline: "#9CCFD8",
-    cache: "#9CCFD8",
-    quota5h: "#EBBCBA",
-    quota7d: "#C4A7E7",
-    paceFast: "#EB6F92",
-    paceSlow: "#9CCFD8",
-    paceEven: "#908CAA",
-    cost: "#F6C177",
-    costToday: "#EBBCBA",
-    timing: "#908CAA",
-    tps: "#9CCFD8",
-    sep: "#524F67",
-    muted: "#908CAA",
-    text: "#E0DEF4",
-    whale: WHALE_DARK
-  },
-  nord: {
-    id: "nord",
-    mode: "dark",
-    badgeModelBg: "#3B4252",
-    badgeModelFg: "#88C0D0",
-    badgeEffortFg: "#EBCB8B",
-    pillBg: "#3B4252",
-    pillBgAlt: "#434C5E",
-    stateReadyBg: "#33423D",
-    stateReadyFg: "#A3BE8C",
-    stateWorkBg: "#4A3A36",
-    stateWorkFg: "#D08770",
-    stateThinkBg: "#43394A",
-    stateThinkFg: "#B48EAD",
-    stateWaitBg: "#494336",
-    stateWaitFg: "#EBCB8B",
-    dir: "#EBCB8B",
-    gitBranch: "#B48EAD",
-    gitClean: "#A3BE8C",
-    gitDirty: "#D08770",
-    gitAheadBehind: "#81A1C1",
-    gitAdd: "#A3BE8C",
-    gitDel: "#BF616A",
-    ctxOk: "#88C0D0",
-    ctxWarn: "#EBCB8B",
-    ctxCrit: "#BF616A",
-    barTrack: "#4C566A",
-    sparkline: "#8FBCBB",
-    cache: "#A3BE8C",
-    quota5h: "#88C0D0",
-    quota7d: "#B48EAD",
-    paceFast: "#D08770",
-    paceSlow: "#A3BE8C",
-    paceEven: "#81A1C1",
-    cost: "#8FBCBB",
-    costToday: "#EBCB8B",
-    timing: "#D8DEE9",
-    tps: "#88C0D0",
-    sep: "#4C566A",
-    muted: "#9AA5B8",
-    text: "#ECEFF4",
-    whale: WHALE_DARK
-  },
-  /**
-   * Adaptive fallback using Codex native semantic theme colors.
-   */
-  terminal: {
-    id: "terminal",
-    mode: "adaptive",
-    badgeModelBg: null,
-    badgeModelFg: "status-model",
-    badgeEffortFg: "accent",
-    pillBg: null,
-    pillBgAlt: null,
-    stateReadyBg: null,
-    stateReadyFg: "green",
-    stateWorkBg: null,
-    stateWorkFg: "yellow",
-    stateThinkBg: null,
-    stateThinkFg: "magenta",
-    stateWaitBg: null,
-    stateWaitFg: "cyan",
-    dir: "status-path",
-    gitBranch: "status-branch",
-    gitClean: "green",
-    gitDirty: "yellow",
-    gitAheadBehind: "cyan",
-    gitAdd: "green",
-    gitDel: "red",
-    ctxOk: "status-progress",
-    ctxWarn: "yellow",
-    ctxCrit: "red",
-    barTrack: "status-metadata",
-    sparkline: "cyan",
-    cache: "green",
-    quota5h: "status-limit",
-    quota7d: "magenta",
-    paceFast: "yellow",
-    paceSlow: "green",
-    paceEven: "status-metadata",
-    cost: "status-usage",
-    costToday: "yellow",
-    timing: "status-metadata",
-    tps: "cyan",
-    sep: "status-metadata",
-    muted: "status-metadata",
-    text: "primary",
-    whale: WHALE_DARK
-  }
+  terminal: definePalette(
+    "terminal",
+    false,
+    ["green", "yellow", "red", "accent", "status-metadata", "white", "primary", "surface", "black"],
+    ["cyan", "green", "blue", "magenta", "cyan", "yellow", "blue", "magenta", "status-metadata"]
+  ),
+  "catppuccin-mocha": definePalette(
+    "catppuccin-mocha",
+    false,
+    ["#a6e3a1", "#f9e2af", "#f38ba8", "#89b4fa", "#6c7086", "#585b70", "#cdd6f4", "#1e1e2e", "#11111b"],
+    ["#b4befe", "#94e2d5", "#74c7ec", "#cba6f7", "#fab387", "#f9e2af", "#89dceb", "#f2cdcd", "#7f849c"]
+  ),
+  "catppuccin-latte": definePalette(
+    "catppuccin-latte",
+    true,
+    ["#40a02b", "#df8e1d", "#d20f39", "#1e66f5", "#9ca0b0", "#9ca0b0", "#4c4f69", "#eff1f5", "#eff1f5"],
+    ["#7287fd", "#179299", "#209fb5", "#8839ef", "#fe640b", "#df8e1d", "#04a5e5", "#dd7878", "#8c8fa1"]
+  ),
+  "tokyo-night": definePalette(
+    "tokyo-night",
+    false,
+    ["#9ece6a", "#e0af68", "#f7768e", "#7aa2f7", "#565f89", "#565f89", "#c0caf5", "#1a1b26", "#1a1b26"],
+    ["#7aa2f7", "#9ece6a", "#7dcfff", "#bb9af7", "#ff9e64", "#e0af68", "#73daca", "#2ac3de", "#565f89"]
+  ),
+  "rose-pine": definePalette(
+    "rose-pine",
+    false,
+    ["#9ccfd8", "#f6c177", "#eb6f92", "#c4a7e7", "#6e6a86", "#6e6a86", "#e0def4", "#191724", "#191724"],
+    ["#c4a7e7", "#9ccfd8", "#31748f", "#ebbcba", "#f6c177", "#f6c177", "#9ccfd8", "#c4a7e7", "#908caa"]
+  ),
+  "gruvbox-dark": definePalette(
+    "gruvbox-dark",
+    false,
+    ["#b8bb26", "#fabd2f", "#fb4934", "#83a598", "#928374", "#504945", "#ebdbb2", "#282828", "#282828"],
+    ["#83a598", "#b8bb26", "#8ec07c", "#d3869b", "#fe8019", "#fabd2f", "#8ec07c", "#83a598", "#928374"]
+  ),
+  "gruvbox-light": definePalette(
+    "gruvbox-light",
+    true,
+    ["#79740e", "#b57614", "#9d0006", "#076678", "#928374", "#d5c4a1", "#3c3836", "#fbf1c7", "#fbf1c7"],
+    ["#076678", "#427b58", "#427b58", "#8f3f71", "#af3a03", "#9d0006", "#427b58", "#b57614", "#928374"]
+  ),
+  nord: definePalette(
+    "nord",
+    false,
+    ["#a3be8c", "#ebcb8b", "#bf616a", "#88c0d0", "#4c566a", "#4c566a", "#d8dee9", "#2e3440", "#2e3440"],
+    ["#88c0d0", "#a3be8c", "#81a1c1", "#b48ead", "#d08770", "#ebcb8b", "#8fbcbb", "#b48ead", "#616e88"]
+  ),
+  "cometix-dark": definePalette(
+    "cometix-dark",
+    false,
+    ["#a6e3a1", "#f9e2af", "#f38ba8", "#89b4fa", "#7f849c", "#585b70", "#cdd6f4", "#1e1e2e", "#1e1e2e"],
+    ["#b4befe", "#94e2d5", "#74c7ec", "#cba6f7", "#fab387", "#f5c2e7", "#89dceb", "#f2cdcd", "#7f849c"]
+  ),
+  "cometix-light": definePalette(
+    "cometix-light",
+    true,
+    ["#40a02b", "#c9800f", "#d20f39", "#1e66f5", "#8c8fa1", "#c9c6bc", "#4c4f69", "#fffefb", "#ffffff"],
+    ["#5c64d6", "#158a90", "#158a90", "#8839ef", "#e0620d", "#c03d8e", "#1b8fbf", "#c4566a", "#8c8fa1"]
+  )
 };
+var PALETTE_IDS = Object.keys(PALETTES2);
 function getPalette(id) {
-  return PALETTES2[id] ?? PALETTES2["gruvbox-dark"];
+  return PALETTES2[id] ?? PALETTES2.terminal;
+}
+function isHex(color) {
+  return typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color);
+}
+function hexToRgb(color) {
+  return [
+    Number.parseInt(color.slice(1, 3), 16),
+    Number.parseInt(color.slice(3, 5), 16),
+    Number.parseInt(color.slice(5, 7), 16)
+  ];
+}
+function mixColor(from, to, t) {
+  if (!isHex(from) || !isHex(to)) return void 0;
+  const a = hexToRgb(from);
+  const b = hexToRgb(to);
+  const clamped = Math.min(1, Math.max(0, t));
+  const out = a.map((v, i) => Math.round(v + (b[i] - v) * clamped).toString(16).padStart(2, "0"));
+  return `#${out.join("")}`;
+}
+function relativeLuminance(color) {
+  const [r, g, b] = hexToRgb(color).map((byte) => {
+    const c = byte / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrastRatio(fg, bg) {
+  if (!isHex(fg) || !isHex(bg)) return null;
+  const l1 = relativeLuminance(fg) + 0.05;
+  const l2 = relativeLuminance(bg) + 0.05;
+  return l1 > l2 ? l1 / l2 : l2 / l1;
+}
+function ensureReadable(fg, bg) {
+  if (!bg) return fg;
+  if (!isHex(fg) || !isHex(bg)) {
+    return fg === bg ? "primary" : fg;
+  }
+  const bgLum = relativeLuminance(bg) + 0.05;
+  const target = bgLum > 0.229 ? "#000000" : "#ffffff";
+  for (let step = 0; step <= 8; step++) {
+    const candidate = step === 0 ? fg : mixColor(fg, target, step / 8);
+    const ratio = contrastRatio(candidate, bg);
+    if (ratio !== null && ratio >= 4.5) return candidate;
+  }
+  return target;
 }
 
-// src/design/whale.ts
-var WHALE_WIDTH = 14;
-var WHALE_ROWS = 3;
-var WHALE_PIXEL_ROWS = WHALE_ROWS * 2;
-var WHALE_IDLE_FRAMES = [
-  {
-    name: "idle-float-1",
-    pixels: [
-      "....O.........",
-      "..BBHHBBB....D",
-      ".BBEBBBBBB..DD",
-      ".BPBBBBBBBBDD.",
-      "..BWWWWWWBBD.D",
-      "...DDDDDB....."
-    ]
-  },
-  {
-    name: "idle-float-2",
-    pixels: [
-      "...O..........",
-      "....O........D",
-      "..BBHHBBB...DD",
-      ".BBEBBBBBBBDD.",
-      ".BPWWWWWWBBD.D",
-      "..BDDDDDB....."
-    ]
-  },
-  {
-    name: "idle-blink",
-    pixels: [
-      ".....O........",
-      "..BBHHBBB...D.",
-      ".BBBBBBBBB.DD.",
-      ".BPBBBBBBBBDD.",
-      "..BWWWWWWBBD..",
-      "...DDDDDB...D."
-    ]
-  },
-  {
-    name: "idle-float-3",
-    pixels: [
-      "....O.........",
-      "...O........D.",
-      "..BBHHBBB..DD.",
-      ".BBEBBBBBBBDD.",
-      ".BPWWWWWWBBD..",
-      "..BDDDDDB...D."
-    ]
-  }
-];
-var WHALE_DANCE_FRAMES = [
-  // Beat 0: Lean LEFT, left fin raised pointing + floating red heart (我真的)
-  {
-    name: "dance-1-love-left",
-    pixels: [
-      ".RR..BHHB..Y..",
-      ".RR.BBBBBB....",
-      "DBBEBBBBEBD...",
-      "..BPWWWWPB..D.",
-      "...BWWWWWWB...",
-      "...DD....DD..."
-    ]
-  },
-  // Beat 1: Sway RIGHT, right fin raised + double red hearts (特别爱你)
-  {
-    name: "dance-2-love-right",
-    pixels: [
-      "..R..BHHB..RR.",
-      "....BBBBBB.RR.",
-      "...BBEBBBBEBD.",
-      ".D..BPWWWWPB..",
-      "...BWWWWWWB...",
-      "....DD..DD...."
-    ]
-  },
-  // Beat 2: Both fins clutching cheeks + sparkling tears forming (为什么)
-  {
-    name: "dance-3-why-tears",
-    pixels: [
-      "..Y..BHHB..Y..",
-      "...BEBBBBEB...",
-      "..DBTWWWWPBD..",
-      "..DBTWWWWTBD..",
-      "...BWWWWWWB...",
-      "...DD....DD..."
-    ]
-  },
-  // Beat 3: Squat beat! Twin cyan tear waterfalls + fat belly shake (你在流泪)
-  {
-    name: "dance-4-crying-squash",
-    pixels: [
-      ".R...BHHBB..R.",
-      "...BBBBBBBB...",
-      ".DBBEBBBBEBBD.",
-      "D.BPTWWWWTPB.D",
-      "..B.TWWWWBTB..",
-      "..DD.BBBB.DD.."
-    ]
-  },
-  // Beat 4: DJ beat left — wipe tear + throw heart + music accent
-  {
-    name: "dance-5-wipe-left",
-    pixels: [
-      "M.RR.BHHB...Y.",
-      "..RR.BBBBBB...",
-      "..DBBEBBBBEB..",
-      ".D.BPTWWWPBD..",
-      "...BTWWWWWWB..",
-      "....DD..DD...."
-    ]
-  },
-  // Beat 5: DJ hype jump! Both fins flung wide, hearts & tears flying symmetrically
-  {
-    name: "dance-6-jump-hype",
-    pixels: [
-      ".R.Y.BHHB.Y.R.",
-      ".D..BEBBBBEB.D",
-      "D..BPTWWWWTPBD",
-      "...BTWWWWWWBT.",
-      "....BBBBBBBB..",
-      "...D........D."
-    ]
-  },
-  // Beat 6: Cheeky left hip sway + wink + tear & heart groove
-  {
-    name: "dance-7-sway-left",
-    pixels: [
-      "..R..BHHBB..M.",
-      "..BBBBBBB.....",
-      ".BBEBBBBBB..Y.",
-      "DBPTWWWWPBD...",
-      "..BTWWWWWWB...",
-      "..DD...DD....."
-    ]
-  },
-  // Beat 7: Cheeky right hip sway + hug fins + twin tears loop back
-  {
-    name: "dance-8-sway-right",
-    pixels: [
-      "..Y...BHHBB.R.",
-      ".....BBBBBBB..",
-      ".M..BEBBBBEB..",
-      "...BPTWWWWTPBD",
-      "...BTWWWWWWB..",
-      ".....DD..DD..."
-    ]
-  }
-];
-function resolvePixelColor(key, palette) {
-  const w = palette.whale;
-  switch (key) {
-    case ".":
-      return null;
-    case "B":
-      return w.body;
-    case "D":
-      return w.bodyDeep;
-    case "H":
-      return w.highlight;
-    case "W":
-      return w.belly;
-    case "E":
-      return w.eye;
-    case "P":
-      return w.blush;
-    case "T":
-      return w.tear;
-    case "R":
-      return w.heart;
-    case "Y":
-      return w.sparkle;
-    case "O":
-      return w.bubble;
-    case "M":
-      return w.note;
-  }
+// src/design/painter.ts
+var NBSP = "\xA0";
+function severityFromPct(usedPct) {
+  if (usedPct >= 80) return "crit";
+  if (usedPct >= 50) return "warn";
+  return "normal";
 }
-function encodeHalfBlockCell(top, bottom) {
-  if (top === null && bottom === null) {
-    return { ch: "\xA0", fg: null, bg: null };
-  }
-  if (top !== null && bottom === null) {
-    return { ch: "\u2580", fg: top, bg: null };
-  }
-  if (top === null && bottom !== null) {
-    return { ch: "\u2584", fg: bottom, bg: null };
-  }
-  if (top === bottom) {
-    return { ch: "\u2588", fg: top, bg: null };
-  }
-  return { ch: "\u2580", fg: top, bg: bottom };
+function preserveEdgeSpaces(text) {
+  return text.replace(/^ +| +$/g, (spaces) => NBSP.repeat(spaces.length));
 }
-function buildWhaleTerminalRow(topRow, bottomRow, palette) {
-  const runs = [];
-  for (let x = 0; x < WHALE_WIDTH; x++) {
-    const topKey = topRow[x] ?? ".";
-    const botKey = bottomRow[x] ?? ".";
-    const token = encodeHalfBlockCell(
-      resolvePixelColor(topKey, palette),
-      resolvePixelColor(botKey, palette)
-    );
-    const prev = runs[runs.length - 1];
-    if (prev && prev.fg === token.fg && prev.bg === token.bg) {
-      prev.text += token.ch;
-    } else {
-      runs.push({ text: token.ch, fg: token.fg, bg: token.bg });
-    }
-  }
-  const rowChildren = [];
-  let inlineBuf = [];
-  const flushInline = () => {
-    if (inlineBuf.length === 0) return;
-    if (inlineBuf.length === 1) {
-      rowChildren.push(inlineBuf[0]);
-    } else {
-      rowChildren.push({ type: "text", children: inlineBuf });
-    }
-    inlineBuf = [];
+function makeSpan(text, color, strong = false) {
+  return {
+    type: "text",
+    props: strong ? { color, weight: "bold" } : { color },
+    children: [preserveEdgeSpaces(text)]
   };
-  for (const run of runs) {
-    if (run.bg === null) {
-      if (run.fg === null) {
-        inlineBuf.push(run.text);
-      } else {
-        inlineBuf.push({
-          type: "text",
-          props: { color: run.fg },
-          children: [run.text]
-        });
-      }
-    } else {
-      flushInline();
-      rowChildren.push({
-        type: "row",
-        props: { gap: 0, background: run.bg, wrap: "nowrap" },
-        children: [
-          run.fg === null ? run.text : { type: "text", props: { color: run.fg }, children: [run.text] }
-        ]
-      });
-    }
-  }
-  flushInline();
-  if (rowChildren.length === 1 && typeof rowChildren[0] !== "string" && rowChildren[0].type === "row") {
-    return rowChildren[0];
-  }
+}
+function makeSurface(background, children) {
   return {
     type: "row",
-    props: { gap: 0, wrap: "nowrap" },
-    children: rowChildren
+    props: { gap: 0, background },
+    children
   };
 }
-function selectWhaleFrame(isActive, tick) {
-  const safeTick = Math.max(0, Math.floor(tick));
-  if (isActive) {
-    return WHALE_DANCE_FRAMES[safeTick % WHALE_DANCE_FRAMES.length];
+function resolveEffectiveSkin(skin, glyphs) {
+  if (glyphs === "ascii" && (skin === "pill" || skin === "powerline")) {
+    return "bracket";
   }
-  return WHALE_IDLE_FRAMES[safeTick % WHALE_IDLE_FRAMES.length];
+  return skin;
 }
-function renderWhaleColumn(isActive, tick, palette) {
-  const frame = selectWhaleFrame(isActive, tick);
-  const rows = [];
-  for (let r = 0; r < WHALE_ROWS; r++) {
-    const top = frame.pixels[r * 2] ?? ".".repeat(WHALE_WIDTH);
-    const bot = frame.pixels[r * 2 + 1] ?? ".".repeat(WHALE_WIDTH);
-    rows.push(buildWhaleTerminalRow(top, bot, palette));
-  }
-  return {
-    frameName: frame.name,
-    node: {
-      type: "row",
-      props: { gap: 1e4, wrap: "wrap" },
-      children: rows
+function paintMetricPieces(item, theme, glyphSet, segmentBg) {
+  const p = theme.palette;
+  const baseColor = p.categories[item.category];
+  const hue = item.severity === "normal" ? baseColor : p[item.severity];
+  const fg = ensureReadable(hue, segmentBg);
+  const track = segmentBg ? mixColor(segmentBg, fg, 0.22) ?? p.muted : p.muted;
+  const elapsedTone = (segmentBg ? mixColor(segmentBg, fg, 0.5) : mixColor(p.muted, p.ink, 0.5)) ?? "white";
+  const quiet2 = segmentBg ? ensureReadable(mixColor(segmentBg, p.ink, 0.5) ?? p.muted, segmentBg) : p.muted;
+  const roleColor = {
+    Icon: ensureReadable(baseColor, segmentBg),
+    Text: fg,
+    Strong: fg,
+    Empty: quiet2,
+    Muted: quiet2,
+    Sep: segmentBg ? quiet2 : p.separator,
+    Good: ensureReadable(p.good, segmentBg),
+    Bad: ensureReadable(p.crit, segmentBg)
+  };
+  const runs = [];
+  for (const part of item.pieces) {
+    let run;
+    if (part.role === "Pace") {
+      if (part.cells <= 0) continue;
+      const bottom = part.elapsed ? elapsedTone : track;
+      const isAscii = theme.glyphs === "ascii";
+      const top = isAscii ? ensureReadable(part.used ? fg : p.ink, bottom) : part.used ? fg : track;
+      const ch = isAscii ? part.used ? "=" : "-" : glyphSet.paceCell;
+      run = { text: ch.repeat(part.cells), fg: top, bg: bottom };
+    } else {
+      if (!part.text) continue;
+      const insetBg = part.inset && segmentBg ? track : void 0;
+      const resolvedFg = part.role === "Fill" ? ensureReadable(part.severity === "normal" ? baseColor : p[part.severity], insetBg ?? segmentBg) : roleColor[part.role];
+      run = {
+        text: part.text,
+        fg: insetBg && part.role === "Empty" ? insetBg : resolvedFg,
+        bg: insetBg,
+        strong: part.role === "Strong",
+        href: part.role === "Fill" ? void 0 : part.href
+      };
     }
-  };
+    const prev = runs.at(-1);
+    if (prev && prev.fg === run.fg && prev.bg === run.bg && prev.strong === run.strong && prev.href === run.href) {
+      prev.text += run.text;
+    } else {
+      runs.push(run);
+    }
+  }
+  return runs.map((run) => {
+    if (!run.href && !run.bg && /^ +$/.test(run.text)) {
+      return NBSP.repeat(run.text.length);
+    }
+    const span = makeSpan(run.text, run.fg, run.strong);
+    if (run.href) {
+      return { type: "link", props: { href: run.href }, children: [span] };
+    }
+    return run.bg ? makeSurface(run.bg, [span]) : span;
+  });
+}
+function segmentBgFor(item, theme) {
+  if (item.category === "custom") return void 0;
+  if (theme.skin !== "pill" && theme.skin !== "powerline") return void 0;
+  const p = theme.palette;
+  const accent = item.severity === "normal" ? p.categories[item.category] : p[item.severity];
+  return mixColor(p.surface, accent, p.light ? 0.16 : 0.22) ?? "black";
+}
+function paintGroup(items, theme, compact, side) {
+  if (items.length === 0) return null;
+  const glyphs = getGlyphs(theme.glyphs);
+  const { skin, palette: p } = theme;
+  const children = [];
+  if (skin === "powerline" && side === "right") {
+    let previousBg2;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const bg = segmentBgFor(item, theme);
+      const content = paintMetricPieces(item, theme, glyphs, bg);
+      if (bg) {
+        const cap = makeSpan(glyphs.powerlineLeft, bg);
+        children.push(previousBg2 ? makeSurface(previousBg2, [cap]) : cap);
+        children.push(makeSurface(bg, [NBSP, ...content, NBSP]));
+      } else {
+        if (i > 0 && !previousBg2) children.push(NBSP);
+        children.push(...content);
+      }
+      previousBg2 = bg;
+    }
+    return { type: "row", props: { gap: 0 }, children };
+  }
+  let previousBg;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const bg = segmentBgFor(item, theme);
+    const isCustom = item.category === "custom";
+    if (skin === "powerline" && previousBg) {
+      const edge = makeSpan(glyphs.powerlineRight, previousBg);
+      children.push(bg ? makeSurface(bg, [edge]) : edge);
+    }
+    if (i > 0 && !(skin === "powerline" && previousBg && bg)) {
+      if (skin === "plain") {
+        children.push(makeSpan(compact ? glyphs.sep : ` ${glyphs.sep} `, p.separator));
+      } else {
+        children.push(NBSP);
+      }
+    }
+    const content = paintMetricPieces(item, theme, glyphs, bg);
+    if (!bg) {
+      if (!isCustom && skin === "bracket") {
+        children.push(makeSpan("[", p.separator), ...content, makeSpan("]", p.separator));
+      } else {
+        children.push(...content);
+      }
+    } else if (skin === "pill") {
+      children.push(makeSpan(glyphs.pillLeft, bg));
+      children.push(makeSurface(bg, [NBSP, ...content, NBSP]));
+      children.push(makeSpan(glyphs.pillRight, bg));
+    } else {
+      children.push(makeSurface(bg, [NBSP, ...content, NBSP]));
+    }
+    previousBg = skin === "powerline" ? bg : void 0;
+  }
+  if (skin === "powerline" && previousBg) {
+    children.push(makeSpan(glyphs.powerlineRight, previousBg));
+  }
+  return { type: "row", props: { gap: 0 }, children };
 }
 
 // src/design/renderer.ts
-var NBSP = "\xA0";
-function span(text, color, bold = false) {
-  if (!text) return "";
-  if (!color && !bold) return text;
-  return {
-    type: "text",
-    props: {
-      ...color ? { color } : {},
-      ...bold ? { weight: "bold" } : {}
-    },
-    children: [text]
-  };
+var GRAPHEMES = new Intl.Segmenter(void 0, { granularity: "grapheme" });
+var WIDE_RE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}\p{Emoji_Presentation}\ufe0f\u20e3]/u;
+var LINE_BREAK = {
+  type: "row",
+  props: { gap: 65536, justify: "start" },
+  children: [
+    { type: "text", children: [] },
+    { type: "text", children: [] }
+  ]
+};
+function graphemeWidth(segment) {
+  return WIDE_RE.test(segment) ? 2 : 1;
 }
-function inline(children) {
-  const filtered = children.filter((c) => c !== null && c !== "");
-  if (filtered.length === 0) return "";
-  if (filtered.length === 1) return filtered[0];
-  return { type: "text", children: filtered };
-}
-function row(children, gap = 0, background = null, wrap = "nowrap") {
-  const filtered = children.filter((c) => c !== null && c !== "");
-  return {
-    type: "row",
-    props: {
-      gap,
-      ...background ? { background } : {},
-      wrap
-    },
-    children: filtered
-  };
-}
-function vstack(rows) {
-  const filtered = rows.filter((r) => r !== null && r !== "");
-  if (filtered.length === 1) return filtered[0];
-  return {
-    type: "row",
-    props: { gap: 1e4, wrap: "wrap" },
-    children: filtered
-  };
-}
-function chip(children, bg, skin, glyphs) {
-  const inner = children.filter((c) => c !== null && c !== "");
-  if (inner.length === 0) return "";
-  if (!bg || skin === "plain") {
-    return inline(inner);
+function displayWidth(text) {
+  if (/^[\x20-\x7e]*$/u.test(text)) return text.length;
+  let width2 = 0;
+  for (const { segment } of GRAPHEMES.segment(text)) {
+    width2 += graphemeWidth(segment);
   }
-  const body = row([inline([NBSP, ...inner, NBSP])], 0, bg, "nowrap");
-  if (skin === "pill" && glyphs.pillLeft && glyphs.pillRight) {
-    return row([span(glyphs.pillLeft, bg), body, span(glyphs.pillRight, bg)], 0, null, "nowrap");
+  return width2;
+}
+function cleanText(raw) {
+  return (raw ?? "").replace(/[\p{Cc}\p{Cs}\s]+/gu, " ").trim();
+}
+function clipText(text, limit, ascii, keepTail = false) {
+  if (displayWidth(text) <= limit) return text;
+  const mark = ascii ? "..." : "\u2026";
+  const segments = Array.from(GRAPHEMES.segment(text), ({ segment }) => segment);
+  if (keepTail) segments.reverse();
+  let kept = "";
+  let w = mark.length;
+  for (const seg of segments) {
+    const sw = graphemeWidth(seg);
+    if (w + sw > limit) break;
+    w += sw;
+    kept = keepTail ? seg + kept : kept + seg;
   }
-  return body;
+  return keepTail ? mark + kept : kept + mark;
+}
+function isNonNegNum2(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function clampCells(value, fallback, max) {
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, max) : fallback;
+}
+function filledCells(pct, width2) {
+  return Math.round(Math.min(100, Math.max(0, pct)) * width2 / 100);
+}
+function makePiece(text, role = "Text") {
+  return { role, text };
+}
+function makeMetric(category, pieces, severity = "normal") {
+  return { category, severity, pieces };
 }
 function formatCompactTokens(tokens) {
   const abs = Math.abs(tokens);
   const sign = tokens < 0 ? "-" : "";
   if (abs >= 1e6) {
     const val = abs / 1e6;
-    return `${sign}${val >= 10 ? val.toFixed(0) : val.toFixed(1)}M`;
+    return `${sign}${val >= 10 ? val.toFixed(0) : Number(val.toFixed(1))}M`;
   }
   if (abs >= 1e3) {
     const val = abs / 1e3;
-    return `${sign}${val >= 100 ? Math.round(val) : val >= 10 ? val.toFixed(0) : val.toFixed(1)}k`;
+    return `${sign}${val >= 100 ? Math.round(val) : Number(val.toFixed(1))}k`;
   }
   return `${sign}${Math.round(abs)}`;
 }
@@ -1959,316 +1590,300 @@ function formatDuration(seconds) {
   const remM = m % 60;
   return `${h}h${String(remM).padStart(2, "0")}m`;
 }
-function truncateMiddleOrEnd(text, maxLen) {
-  const chars = Array.from(text);
-  if (chars.length <= maxLen) return text;
-  return `${chars.slice(0, Math.max(1, maxLen - 1)).join("")}\u2026`;
+function buildPacePieces(usedPct, elapsedPct, width2) {
+  const u = filledCells(usedPct, width2);
+  const e = filledCells(elapsedPct, width2);
+  const cuts = [0, Math.min(u, e), Math.max(u, e), width2];
+  const pieces = [];
+  for (let i = 0; i < cuts.length - 1; i++) {
+    const start = cuts[i];
+    const length = cuts[i + 1] - start;
+    if (length > 0) {
+      pieces.push({ role: "Pace", cells: length, used: start < u, elapsed: start < e });
+    }
+  }
+  return pieces;
 }
-function basenameDir(cwd) {
-  const norm = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!norm) return cwd;
-  const parts = norm.split("/");
-  return truncateMiddleOrEnd(parts[parts.length - 1] || norm, 16);
-}
-function shortModelName(raw) {
-  return truncateMiddleOrEnd(raw.trim() || "Codex", 20);
-}
-function heatColor(usedPct, ok, warn, crit) {
-  if (usedPct >= 85) return crit;
-  if (usedPct >= 60) return warn;
-  return ok;
-}
-function renderModelAnchor(ctx, p, g) {
+function projectModel(ctx, compact) {
+  const ascii = ctx.config.glyphs === "ascii";
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const joiner = compact ? glyphs.dot : ` ${glyphs.dot} `;
   const model = ctx.state.thread?.model;
-  const name = shortModelName(model?.display_name ?? model?.id ?? "Codex");
-  const effort = model?.reasoning_level;
-  const rawTier = model?.service_tier_display_name || model?.service_tier || "";
-  const normTier = rawTier.trim().toLowerCase();
-  const fast = normTier && normTier !== "default" && normTier !== "normal" && normTier !== "standard" ? rawTier.trim() : null;
-  const skin = ctx.config.skin;
-  const hasBadgeBg = skin !== "plain" && p.badgeModelBg !== null;
-  const iconPrefix = g.model ? `${g.model}${NBSP}` : "";
-  const effortSuffix = [effort, fast ? `${g.effort}${fast}` : null].filter(Boolean).join(NBSP);
-  if (skin === "plain") {
-    return inline([
-      span(`${iconPrefix}${name}`, p.ctxOk, true),
-      ...effortSuffix ? [span(`${NBSP}${g.dot}${NBSP}${effortSuffix}`, p.dir, true)] : []
-    ]);
-  }
-  return chip(
-    [
-      span(`${iconPrefix}${name}`, hasBadgeBg ? p.badgeModelFg : p.ctxOk, true),
-      ...effortSuffix ? [span(`${NBSP}${g.dot}${NBSP}${effortSuffix}`, hasBadgeBg ? p.badgeEffortFg : p.dir, true)] : []
-    ],
-    p.badgeModelBg,
-    skin,
-    g
-  );
+  const name = clipText(cleanText(model?.display_name ?? model?.id) || "Codex", compact ? 22 : 36, ascii);
+  const effort = clipText(cleanText(model?.reasoning_level), 10, ascii);
+  const rawTier = cleanText(model?.service_tier_display_name || model?.service_tier);
+  const tier = rawTier && !/^(auto|default|normal|standard)$/i.test(rawTier) ? clipText(rawTier, 10, ascii) : "";
+  const pieces = [makePiece(name, "Strong")];
+  if (effort) pieces.push(makePiece(joiner, "Sep"), makePiece(effort, "Muted"));
+  if (tier) pieces.push(makePiece(` ${tier}`, "Icon"));
+  return makeMetric("identity", pieces);
 }
-function renderRunState(ctx, p, g) {
-  const runState = ctx.state.thread?.agent.state;
-  if (!runState) return null;
-  const tick = ctx.animationTick;
-  let glyph;
-  let label;
-  let fg;
-  let bg;
-  switch (runState) {
-    case "working":
-      glyph = g.stateWorking[tick % g.stateWorking.length];
-      label = "working";
-      fg = p.stateWorkFg;
-      bg = p.stateWorkBg;
-      break;
-    case "thinking":
-      glyph = g.stateThinking[tick % g.stateThinking.length];
-      label = `think${NBSP}${NBSP}`;
-      fg = p.stateThinkFg;
-      bg = p.stateThinkBg;
-      break;
-    case "waiting":
-      glyph = g.stateWaiting;
-      label = "waiting";
-      fg = p.stateWaitFg;
-      bg = p.stateWaitBg;
-      break;
-    case "starting":
-      glyph = g.stateStarting;
-      label = "booting";
-      fg = p.muted;
-      bg = p.pillBg;
-      break;
-    case "ready":
-    default:
-      glyph = g.stateReady;
-      label = `ready${NBSP}${NBSP}`;
-      fg = p.stateReadyFg;
-      bg = p.stateReadyBg;
-      break;
-  }
-  const content = span(`${glyph}${NBSP}${label}`, fg, runState === "working" || runState === "thinking");
-  if (ctx.config.skin === "plain") return content;
-  return chip([content], bg, ctx.config.skin, g);
+function projectRunState(ctx) {
+  if (!ctx.config.modules.runState) return null;
+  const state = ctx.state.thread?.agent.state;
+  if (!state) return null;
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const icon = glyphs.runState[state];
+  const textRole = state === "ready" ? "Good" : "Text";
+  const pieces = ctx.config.glyphs === "ascii" ? [makePiece(state, textRole)] : [makePiece(`${icon} `, "Icon"), makePiece(state, textRole)];
+  return makeMetric("system", pieces);
 }
-function renderDirectory(ctx, p, g) {
+function projectPermissions(ctx) {
+  if (!ctx.config.modules.permissions) return null;
+  const thread = ctx.state.thread;
+  const approval = thread?.approval;
+  const perms = thread?.permissions;
+  const unrestrictedFs = perms?.type === "managed" && perms.file_system.type === "unrestricted";
+  const unsafe = perms?.type === "disabled" || unrestrictedFs;
+  const fullAuto = approval?.policy === "never";
+  if (!unsafe && !fullAuto) return null;
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const label = unsafe ? "UNSAFE" : "AUTO";
+  return makeMetric("system", [makePiece(`${glyphs.warnIcon}${label}`, "Strong")], unsafe ? "crit" : "warn");
+}
+function projectDirectory(ctx, compact) {
+  if (!ctx.config.modules.dir) return null;
   const cwd = ctx.state.thread?.workspace.cwd;
   if (!cwd) return null;
-  const name = basenameDir(cwd);
-  const icon = g.dir ? `${g.dir}${NBSP}` : "";
-  const content = span(`${icon}${name}`, p.dir, true);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBg, "pill", g) : content;
+  const norm = cwd.replace(/[\\/]+$/, "");
+  const base = cleanText(norm.split(/[\\/]/).at(-1) || norm);
+  if (!base) return null;
+  const ascii = ctx.config.glyphs === "ascii";
+  return makeMetric("workspace", [makePiece(clipText(base, compact ? ascii ? 12 : 10 : 24, ascii))]);
 }
-function renderGit(ctx, p, g) {
+function projectGit(ctx, compact, minimal) {
   if (!ctx.config.modules.git) return null;
   const git = ctx.git;
   if (!git || !git.isRepo || !git.branch) return null;
-  const branchName = truncateMiddleOrEnd(git.branch, 15);
-  const parts = [
-    span(`${g.git ? `${g.git}${NBSP}` : ""}${git.detached ? "@" : ""}${branchName}`, p.gitBranch, true)
+  const ascii = ctx.config.glyphs === "ascii";
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const rawBranch = cleanText(git.branch) || "HEAD";
+  const limit = compact ? 14 : 26;
+  const prefix = ascii ? ".../" : "\u2026/";
+  const leaf = rawBranch.split("/").at(-1);
+  const branch = displayWidth(rawBranch) > limit && leaf !== rawBranch && displayWidth(prefix + leaf) <= limit ? prefix + leaf : clipText(rawBranch, limit, ascii, true);
+  const dirty = git.dirty || git.staged || git.untracked;
+  const pieces = [
+    makePiece(`${git.detached ? "@" : ""}${branch}${dirty ? glyphs.dirty : ""}`, "Strong")
   ];
-  let flags = "";
-  if (git.dirty) flags += g.gitDirty;
-  if (git.staged) flags += g.gitStaged;
-  if (git.untracked) flags += g.gitUntracked;
-  parts.push(flags ? span(`${NBSP}${flags}`, p.gitDirty) : span(`${NBSP}${g.gitClean}`, p.gitClean));
-  if (git.ahead > 0 || git.behind > 0) {
-    const ab = `${git.ahead > 0 ? `${g.ahead}${git.ahead}` : ""}${git.behind > 0 ? `${g.behind}${git.behind}` : ""}`;
-    parts.push(span(`${NBSP}${ab}`, p.gitAheadBehind));
+  if (git.worktree) {
+    pieces.push(makePiece(` ${glyphs.worktree}`, "Icon"));
   }
-  if (git.added > 0 || git.deleted > 0) {
-    if (git.added > 0) parts.push(span(`${NBSP}+${git.added}`, p.gitAdd));
-    if (git.deleted > 0) parts.push(span(`${git.added > 0 ? "/" : NBSP}-${git.deleted}`, p.gitDel));
-  }
-  const content = inline(parts);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBg, "pill", g) : content;
-}
-function renderContext(ctx, p, g, compact = false) {
-  const { usedPct, remainingPct, usedTokens, sparklineSamples } = ctx.context;
-  if (usedPct === null) return null;
-  const displayPct = ctx.config.percentMode === "remaining" && remainingPct !== null ? remainingPct : usedPct;
-  const color = heatColor(usedPct, p.ctxOk, p.ctxWarn, p.ctxCrit);
-  const ring = pickContextRing(usedPct, g);
-  const barLen = compact ? 5 : Math.min(5, ctx.config.barWidth);
-  const bar = buildProgressBar(displayPct, barLen, g);
-  const parts = [
-    span(`${ring ? `${ring}${NBSP}` : `ctx${NBSP}`}${g.barFrameLeft}${bar.filled}`, color)
-  ];
-  if (bar.empty) {
-    parts.push(span(`${bar.empty}${g.barFrameRight}`, p.barTrack));
-  } else {
-    parts.push(span(g.barFrameRight, color));
-  }
-  parts.push(span(`${NBSP}${Math.round(displayPct)}%`, color, true));
-  if (usedTokens !== null) {
-    parts.push(span(`${NBSP}${g.dot}${NBSP}${formatCompactTokens(usedTokens)}`, p.muted));
-  }
-  if (ctx.config.modules.sparkline && !compact && sparklineSamples.length >= 2) {
-    const spark = buildSparkline(sparklineSamples.slice(-5), g);
-    if (spark) {
-      parts.push(span(`${NBSP}${spark}`, p.sparkline));
+  if (!minimal) {
+    if (git.ahead > 0) pieces.push(makePiece(` ${glyphs.ahead}${formatCompactTokens(git.ahead)}`, "Muted"));
+    if (git.behind > 0) pieces.push(makePiece(` ${glyphs.behind}${formatCompactTokens(git.behind)}`, "Muted"));
+    if (ctx.config.modules.gitLines && (git.added > 0 || git.deleted > 0)) {
+      pieces.push(makePiece(" ", "Sep"));
+      if (git.added > 0) pieces.push(makePiece(`+${formatCompactTokens(git.added)}`, "Good"));
+      if (git.added > 0 && git.deleted > 0) pieces.push(makePiece("/", "Sep"));
+      if (git.deleted > 0) pieces.push(makePiece(`-${formatCompactTokens(git.deleted)}`, "Bad"));
     }
   }
-  const content = inline(parts);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBg, "pill", g) : content;
+  return makeMetric("vcs", pieces);
 }
-function renderCache(ctx, p, g) {
+function projectContext(ctx, compact, minimal) {
+  const { usedPct, remainingPct, usedTokens } = ctx.context;
+  if (!isNonNegNum2(usedPct)) return null;
+  const ascii = ctx.config.glyphs === "ascii";
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const displayPct = ctx.config.percentMode === "remaining" && isNonNegNum2(remainingPct) ? remainingPct : usedPct;
+  const sev = severityFromPct(usedPct);
+  const pieces = [makePiece("ctx ", "Icon")];
+  if (ctx.config.contextWidget === "gauge" && !ascii) {
+    const ring = pickGaugeGlyph(displayPct, glyphs);
+    if (ring) {
+      pieces.push({ role: "Fill", text: ring, severity: sev }, makePiece(" ", "Sep"));
+    }
+  } else if (ctx.config.contextWidget === "bar" && !minimal) {
+    const width2 = clampCells(ctx.config.barWidth, 8, compact ? 6 : 20);
+    const active = filledCells(displayPct, width2);
+    if (active > 0) {
+      pieces.push({ role: "Fill", text: glyphs.barFull.repeat(active), severity: sev, inset: true });
+    }
+    if (active < width2) {
+      pieces.push({ role: "Empty", text: glyphs.barEmpty.repeat(width2 - active), inset: true });
+    }
+    pieces.push(makePiece(" ", "Sep"));
+  }
+  pieces.push(makePiece(`${Math.round(displayPct)}%`, "Strong"));
+  if (!minimal && isNonNegNum2(usedTokens)) {
+    pieces.push(makePiece(` ${glyphs.dot} `, "Sep"), makePiece(formatCompactTokens(usedTokens), "Muted"));
+  }
+  return makeMetric("context", pieces, sev);
+}
+function projectCache(ctx) {
   if (!ctx.config.modules.cache) return null;
-  if (ctx.cache.hitPct === null) return null;
-  const icon = g.cache ? `${g.cache}${NBSP}` : "";
-  const content = inline([
-    span(`${icon}${ctx.cache.hitPct}%`, p.cache, true),
-    span(`${NBSP}hit`, p.muted)
+  if (!isNonNegNum2(ctx.cache.hitPct)) return null;
+  return makeMetric("cache", [
+    makePiece(`${Math.round(ctx.cache.hitPct)}%`, "Strong"),
+    makePiece(" hit", "Muted")
   ]);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBg, "pill", g) : content;
 }
-function renderQuota(q, ctx, p, g, compact = false) {
+function projectQuota(q, ctx, compact, minimal) {
+  const ascii = ctx.config.glyphs === "ascii";
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const pieces = [makePiece(q.label, "Icon")];
+  if (!minimal && ctx.config.modules.paceBar && !ascii) {
+    const elapsed = isNonNegNum2(q.elapsedPct) ? q.elapsedPct : 0;
+    const width2 = clampCells(ctx.config.quotaBarWidth, 6, compact ? 6 : 12);
+    pieces.push(makePiece(" ", "Sep"), ...buildPacePieces(q.usedPct, elapsed, width2));
+  }
   const displayPct = ctx.config.percentMode === "remaining" ? q.remainingPct : q.usedPct;
-  const baseColor = q.label === "5h" ? p.quota5h : p.quota7d;
-  const fillColor = heatColor(q.usedPct, baseColor, p.ctxWarn, p.ctxCrit);
-  const icon = q.label === "5h" ? g.quota5h : g.quota7d;
-  const barLen = compact ? 3 : Math.min(4, ctx.config.quotaBarWidth);
-  const bar = buildProgressBar(displayPct, barLen, g);
-  const parts = [
-    span(`${icon ? `${icon}${NBSP}` : ""}${q.label}${NBSP}${bar.filled}`, fillColor)
-  ];
-  if (bar.empty) {
-    parts.push(span(bar.empty, p.barTrack));
+  pieces.push(makePiece(` ${Math.round(displayPct)}%`, "Strong"));
+  const reset = clipText(cleanText(q.resetText), 14, ascii);
+  if (!minimal && reset) {
+    pieces.push(makePiece(` ${reset}`, "Muted"));
   }
-  parts.push(span(`${NBSP}${Math.round(displayPct)}%`, fillColor, true));
-  if (q.resetText) {
-    parts.push(span(`${NBSP}${q.resetText}`, p.muted));
+  if (q.paceDeltaPct !== null && Number.isFinite(q.paceDeltaPct)) {
+    const delta = Math.round(q.paceDeltaPct);
+    const sign = delta > 0 ? glyphs.paceFast : delta < 0 ? glyphs.paceSlow : glyphs.paceEven;
+    const role = delta > 0 ? "Bad" : delta < 0 ? "Good" : "Muted";
+    const sep = minimal ? " " : compact ? " " : ` ${glyphs.dot} `;
+    pieces.push(makePiece(sep, "Sep"), makePiece(`${sign}${Math.abs(delta)}%`, role));
   }
-  if (q.paceDeltaPct !== null) {
-    const abs = Math.abs(q.paceDeltaPct);
-    if (abs <= 2) {
-      parts.push(span(`${NBSP}${g.paceEven}`, p.paceEven));
-    } else if (q.paceDeltaPct > 0) {
-      parts.push(span(`${NBSP}${g.paceFast}${abs}%`, p.paceFast, abs >= 15));
-    } else {
-      parts.push(span(`${NBSP}${g.paceSlow}${abs}%`, p.paceSlow));
-    }
-  }
-  const content = inline(parts);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBg, "pill", g) : content;
+  return makeMetric("quota", pieces, severityFromPct(q.usedPct));
 }
-function renderCost(ctx, p, g) {
-  if (!ctx.config.modules.cost) return null;
-  if (!ctx.cost) return null;
-  const prefix = ctx.cost.estimated ? "~" : "";
-  const icon = g.cost && g.cost !== "$" ? `${g.cost}${NBSP}` : "";
-  const parts = [span(`${icon}${prefix}${formatUsd(ctx.cost.sessionUsd)}`, p.cost, true)];
-  if (ctx.config.modules.todayCost && ctx.cost.todayUsd > 0) {
-    parts.push(span(`${NBSP}${g.dot}${NBSP}${formatUsd(ctx.cost.todayUsd)}${NBSP}day`, p.costToday));
+function projectCost(ctx, compact, minimal = false) {
+  const { modules } = ctx.config;
+  const { sessionUsd, todayUsd, estimated } = ctx.cost;
+  const glyphs = getGlyphs(ctx.config.glyphs);
+  const joiner = compact ? glyphs.dot : ` ${glyphs.dot} `;
+  const pieces = [];
+  if (modules.cost && isNonNegNum2(sessionUsd)) {
+    pieces.push(makePiece(`${estimated ? "~" : ""}${formatUsd(sessionUsd)}`, "Strong"));
   }
-  const content = inline(parts);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBgAlt, "pill", g) : content;
+  const showToday = modules.todayCost && isNonNegNum2(todayUsd) && todayUsd > 0 && (!minimal || pieces.length === 0);
+  if (showToday) {
+    if (pieces.length > 0) pieces.push(makePiece(joiner, "Sep"));
+    pieces.push(makePiece(`${formatUsd(todayUsd)} day`, pieces.length > 0 ? "Muted" : "Strong"));
+  }
+  return pieces.length > 0 ? makeMetric("cost", pieces) : null;
 }
-function renderTiming(ctx, p, g) {
-  const parts = [];
-  const isActive = ctx.state.thread?.agent.state === "working" || ctx.state.thread?.agent.state === "thinking";
-  if (ctx.config.modules.timer) {
-    const sec = isActive && ctx.timing.turnElapsedSec !== null ? ctx.timing.turnElapsedSec : ctx.timing.sessionElapsedSec;
-    if (sec > 0 || isActive) {
-      parts.push(
-        span(
-          `${g.timer ? `${g.timer}${NBSP}` : ""}${formatDuration(sec)}`,
-          isActive ? p.stateWorkFg : p.timing,
-          isActive
-        )
-      );
-    }
-  }
-  if (ctx.config.modules.tps && ctx.timing.outputTps !== null && ctx.timing.outputTps > 0) {
-    const dot = parts.length > 0 ? `${NBSP}${g.dot}${NBSP}` : "";
-    const speedIcon = g.speed ? `${g.speed}${NBSP}` : "";
-    parts.push(span(`${dot}${speedIcon}${Math.round(ctx.timing.outputTps)}${NBSP}t/s`, p.tps));
-  }
-  if (parts.length === 0) return null;
-  const content = inline(parts);
-  return ctx.config.skin === "pill" ? chip([content], p.pillBgAlt, "pill", g) : content;
+function projectTiming(ctx) {
+  if (!ctx.config.modules.timer) return null;
+  const state = ctx.state.thread?.agent.state;
+  const isActive = state === "working" || state === "thinking";
+  const seconds = isActive && isNonNegNum2(ctx.timing.turnElapsedSec) ? ctx.timing.turnElapsedSec : ctx.timing.sessionElapsedSec;
+  if (!isNonNegNum2(seconds)) return null;
+  if (seconds === 0 && !isActive) return null;
+  return makeMetric("timing", [makePiece(formatDuration(seconds), isActive ? "Strong" : "Text")]);
 }
-function joinSegments(items, skin, p, g) {
-  const filtered = items.filter((item) => item !== null && item !== "");
-  if (filtered.length === 0) return "";
-  if (skin === "pill") {
-    return row(filtered, 1, null, "wrap");
-  }
-  const withSep = [];
-  for (let i = 0; i < filtered.length; i++) {
-    if (i > 0) {
-      withSep.push(span(g.sep, p.sep));
-    }
-    withSep.push(filtered[i]);
-  }
-  return row(withSep, 1, null, "wrap");
+function projectEggLink(ctx) {
+  const egg = ctx.config.eggLink;
+  if (!egg) return null;
+  const label = cleanText(egg.label);
+  const cols = displayWidth(label);
+  if (!label || cols < 1 || cols > 10) return null;
+  if (!isValidLinkHref(egg.href)) return null;
+  return makeMetric("custom", [{ role: "Text", text: label, href: egg.href }]);
 }
-function buildTree(ctx, compact) {
-  const p = getPalette(ctx.config.palette);
-  const g = getGlyphs(ctx.config.glyphs);
-  const skin = ctx.config.skin;
-  const modelNode = renderModelAnchor(ctx, p, g);
-  const stateNode = renderRunState(ctx, p, g);
-  const dirNode = renderDirectory(ctx, p, g);
-  const gitNode = renderGit(ctx, p, g);
-  const costNode = renderCost(ctx, p, g);
-  const timingNode = renderTiming(ctx, p, g);
-  const ctxNode = renderContext(ctx, p, g, compact);
-  const cacheNode = renderCache(ctx, p, g);
-  const quotaNodes = ctx.config.modules.quotas ? ctx.quotas.map((q) => renderQuota(q, ctx, p, g, compact)) : [];
-  if (ctx.variant === "standard") {
-    const line1Left = joinSegments([modelNode, stateNode, dirNode, gitNode], skin, p, g);
-    const line2Left = joinSegments([ctxNode, cacheNode, ...quotaNodes], skin, p, g);
-    const hasRight = costNode !== null || timingNode !== null;
-    if (!hasRight) {
-      return vstack([line1Left, line2Left]);
-    }
-    const leftCol = vstack([line1Left, line2Left]);
-    const rightCol = vstack([
-      costNode ?? timingNode ?? NBSP,
-      costNode && timingNode ? timingNode : NBSP
+function present(items) {
+  return items.filter((m) => m !== null);
+}
+function projectLines(ctx, compact, trimSecondary = false) {
+  const minimal = ctx.config.preset === "minimal";
+  const quotas = ctx.config.modules.quotas ? ctx.quotas : [];
+  const gitCtx = trimSecondary ? { ...ctx, config: { ...ctx.config, modules: { ...ctx.config.modules, gitLines: false } } } : ctx;
+  const line1Left = present([
+    projectModel(ctx, compact),
+    minimal ? null : projectRunState(ctx),
+    minimal ? null : projectPermissions(ctx),
+    trimSecondary && ctx.git?.isRepo ? null : projectDirectory(ctx, compact),
+    projectGit(gitCtx, compact, minimal)
+  ]);
+  const context = projectContext(ctx, compact, minimal);
+  if (minimal) {
+    const primary = quotas.find((q) => q.label === "5h") ?? quotas[0];
+    const minLeft = present([...line1Left, context]);
+    const minRight = present([
+      primary ? projectQuota(primary, ctx, compact, true) : null,
+      projectCost(ctx, compact, true),
+      projectEggLink(ctx)
     ]);
-    return row([leftCol, rightCol], 2, null, "nowrap");
+    return [[minLeft, minRight]];
   }
-  const isActive = ctx.state.thread?.agent.state === "working" || ctx.state.thread?.agent.state === "thinking";
-  const whaleLine1 = joinSegments([modelNode, stateNode, dirNode, gitNode], skin, p, g);
-  const whaleLine2 = joinSegments([ctxNode, cacheNode, ...quotaNodes], skin, p, g);
-  const whaleLine3 = joinSegments([costNode, timingNode], skin, p, g);
-  const hasLine2 = ctxNode !== null || cacheNode !== null || quotaNodes.length > 0;
-  const hasLine3 = costNode !== null || timingNode !== null;
-  const leftRows = [
-    whaleLine1,
-    hasLine2 ? whaleLine2 : hasLine3 ? whaleLine3 : NBSP,
-    hasLine2 && hasLine3 ? whaleLine3 : NBSP
-  ];
-  const { node: whaleCol } = renderWhaleColumn(isActive, ctx.animationTick, p);
-  return row([vstack(leftRows), whaleCol], 2, null, "nowrap");
+  const line1Right = present([projectCost(ctx, compact, false), projectTiming(ctx), projectEggLink(ctx)]);
+  const line2Left = present([context, projectCache(ctx)]);
+  const line2Right = quotas.map((q) => projectQuota(q, ctx, compact, false));
+  const lines = [[line1Left, line1Right]];
+  if (line2Left.length > 0 || line2Right.length > 0) {
+    lines.push([line2Left, line2Right]);
+  }
+  return lines;
+}
+function preferredWidth(node) {
+  if (node === null) return 0;
+  if (typeof node === "string") return displayWidth(node);
+  let total = 0;
+  let visible = 0;
+  for (const child of node.children) {
+    if (child === null) continue;
+    total += preferredWidth(child);
+    visible += 1;
+  }
+  if (node.type === "row" && visible > 1) {
+    total += node.props.gap * (visible - 1);
+  }
+  return total;
+}
+function assembleTree(ctx, theme, forceCompact = false) {
+  const paintLines = (tight, trimSecondary = false) => projectLines(ctx, tight, trimSecondary).map(
+    ([l, r]) => [paintGroup(l, theme, tight, "left"), paintGroup(r, theme, tight, "right")]
+  );
+  const lineWidth = ([l, r]) => preferredWidth(l) + preferredWidth(r) + (l && r ? 1 : 0);
+  const normal = paintLines(forceCompact, false);
+  const targetWidth = ctx.config.preset === "minimal" ? 98 : 116;
+  let tightCache;
+  let trimmedCache;
+  const rootChildren = [];
+  for (let i = 0; i < normal.length; i++) {
+    let chosen = normal[i];
+    if (!forceCompact && lineWidth(chosen) > targetWidth) {
+      tightCache ??= paintLines(true, false);
+      chosen = tightCache[i] ?? chosen;
+    }
+    if (lineWidth(chosen) > targetWidth) {
+      trimmedCache ??= paintLines(true, true);
+      chosen = trimmedCache[i] ?? chosen;
+    }
+    const [left, right] = chosen;
+    if (!left && !right) continue;
+    if (rootChildren.length > 0) {
+      rootChildren.push(LINE_BREAK);
+    }
+    if (left && right) {
+      rootChildren.push(left, right);
+    } else if (left) {
+      rootChildren.push(left);
+    } else if (right) {
+      rootChildren.push({ type: "text", children: [] }, right);
+    }
+  }
+  if (rootChildren.length === 0) return null;
+  return {
+    type: "row",
+    props: { gap: 1, wrap: "wrap", justify: "between" },
+    children: rootChildren
+  };
 }
 function renderStatusline(ctx) {
-  const tree = buildTree(ctx, false);
-  const stats = inspectUiTree(tree);
-  if (stats.valid) {
-    return tree;
-  }
-  const compactTree = buildTree(
-    {
-      ...ctx,
-      config: {
-        ...ctx.config,
-        skin: ctx.config.skin === "pill" ? "editorial" : ctx.config.skin,
-        modules: { ...ctx.config.modules, sparkline: false }
-      }
-    },
-    true
-  );
-  if (inspectUiTree(compactTree).valid) {
-    return compactTree;
-  }
-  const fallbackModel = ctx.state.thread?.model.display_name ?? "Codex";
-  const pct = ctx.context.usedPct !== null ? ` \xB7 ctx ${Math.round(ctx.context.usedPct)}%` : "";
-  const state = ctx.state.thread?.agent.state ? ` \xB7 ${ctx.state.thread.agent.state}` : "";
-  const safeTree = `${fallbackModel}${pct}${state}`;
-  if (inspectUiTree(safeTree).nodes <= CODEX_LIMITS.MAX_NODES) {
-    return safeTree;
+  const { glyphs, palette, skin } = ctx.config;
+  const theme = {
+    palette: getPalette(palette),
+    skin: resolveEffectiveSkin(skin, glyphs),
+    glyphs
+  };
+  const fullTree = assembleTree(ctx, theme, false);
+  if (inspectUiTree(fullTree).valid) return fullTree;
+  const compactTree = assembleTree(ctx, { ...theme, skin: "plain" }, true);
+  if (inspectUiTree(compactTree).valid) return compactTree;
+  const ascii = glyphs === "ascii";
+  const model = clipText(cleanText(ctx.state.thread?.model.display_name) || "Codex", 24, ascii);
+  const pct = isNonNegNum2(ctx.context.usedPct) ? `ctx ${Math.round(ctx.context.usedPct)}%` : "";
+  const state = ctx.state.thread?.agent.state ?? "";
+  const summary = [model, pct, state].filter(Boolean).join(ascii ? " | " : " \xB7 ");
+  if (inspectUiTree(summary).nodes <= CODEX_LIMITS.MAX_NODES && inspectUiTree(summary).valid) {
+    return summary;
   }
   return "Codex";
 }
@@ -2276,68 +1891,86 @@ function renderStatusline(ctx) {
 // src/protocol/mcp-server.ts
 import { createInterface } from "node:readline";
 var STATE_KEY = "com.openai/codex-statusline-state";
+var VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+var SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
 var MIME_TYPE = "application/json";
-var PROVIDERS = [
-  { variant: "standard", name: ENTRYPOINTS.STANDARD_TOOL, title: ENTRYPOINTS.STANDARD_TITLE, uri: ENTRYPOINTS.STANDARD_URI },
-  { variant: "whale", name: ENTRYPOINTS.WHALE_TOOL, title: ENTRYPOINTS.WHALE_TITLE, uri: ENTRYPOINTS.WHALE_URI }
-];
+var CAPABILITIES = { tools: {}, resources: {} };
+var RESOURCE = { name: ENTRYPOINTS.TOOL_NAME, title: ENTRYPOINTS.TOOL_TITLE, uri: ENTRYPOINTS.RESOURCE_URI, mimeType: MIME_TYPE };
+var TOOL = {
+  name: ENTRYPOINTS.TOOL_NAME,
+  title: ENTRYPOINTS.TOOL_TITLE,
+  inputSchema: { type: "object", properties: {} },
+  _meta: { "openai/ui": { entrypoints: [{ type: "statusline", resourceUri: ENTRYPOINTS.RESOURCE_URI }] } }
+};
 function record(value) {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     return value;
   }
   return void 0;
 }
-function error(code, message) {
-  return { error: { code, message } };
+function error(code, message, data) {
+  return { error: { code, message, data } };
 }
-function uiText(render, state, variant) {
+function uiText(render, state) {
   try {
-    const text = JSON.stringify(render(state, variant));
-    if (typeof text === "string" && Buffer.byteLength(text, "utf8") <= CODEX_LIMITS.MAX_JSON_BYTES && inspectUiTree(JSON.parse(text)).valid) {
-      return text;
-    }
+    const text = JSON.stringify(render(state));
+    if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > CODEX_LIMITS.MAX_JSON_BYTES) return "null";
+    const tree = JSON.parse(text, (_key, value) => {
+      if (typeof value === "string" && new RegExp("\\p{Cs}", "u").test(value)) throw new Error("Invalid Unicode in UI tree");
+      return value;
+    });
+    if (inspectUiTree(tree).valid) return text;
   } catch {
   }
   return "null";
 }
 function dispatch(method, params, render, version) {
+  const meta = record(params._meta);
+  const requested = meta?.[VERSION_KEY];
+  if (requested !== void 0 && typeof requested !== "string") {
+    return error(-32602, "Invalid protocol version");
+  }
+  if (requested !== void 0 && requested !== MCP_VERSIONS.MODERN && requested !== MCP_VERSIONS.LEGACY) {
+    return error(-32022, "Unsupported protocol version", { requested, supported: MCP_VERSIONS.SUPPORTED });
+  }
+  const modern = requested === MCP_VERSIONS.MODERN;
+  const serverInfo = { name: ENTRYPOINTS.SERVER_NAME, version };
+  const modernFields = { resultType: "complete", _meta: { [SERVER_INFO_KEY]: serverInfo } };
+  const cacheHints = { ttlMs: 0, cacheScope: "private" };
+  const result = (body, cacheable = true) => modern ? { result: { ...body, ...modernFields, ...cacheable ? cacheHints : {} } } : { result: body };
   switch (method) {
-    case "initialize":
+    case "server/discover":
       return { result: {
-        protocolVersion: "2025-06-18",
-        capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: ENTRYPOINTS.SERVER_NAME, version }
+        supportedVersions: MCP_VERSIONS.SUPPORTED,
+        capabilities: CAPABILITIES,
+        ...modernFields,
+        ...cacheHints
       } };
+    case "initialize":
+      if (modern) return error(-32601, "Method not found");
+      return { result: { protocolVersion: MCP_VERSIONS.LEGACY, capabilities: CAPABILITIES, serverInfo } };
     case "ping":
-      return { result: {} };
+      return modern ? error(-32601, "Method not found") : { result: {} };
     case "tools/list":
-      return { result: { tools: PROVIDERS.map(({ name, title, uri }) => ({
-        name,
-        title,
-        inputSchema: { type: "object", properties: {} },
-        _meta: { "openai/ui": { entrypoints: [{ type: "statusline", resourceUri: uri }] } }
-      })) } };
-    case "tools/call": {
-      const provider = PROVIDERS.find(({ name }) => name === params.name);
-      if (!provider) return error(-32602, "Unknown tool name");
-      return { result: { content: [{ type: "text", text: `The statusline resource is ${provider.uri}.` }] } };
-    }
+      return result({ tools: [TOOL] });
+    case "tools/call":
+      if (params.name !== TOOL.name) return error(-32602, "Unknown tool name");
+      return result({ content: [{ type: "text", text: `The statusline resource is ${RESOURCE.uri}.` }] }, false);
     case "resources/list":
-      return { result: { resources: PROVIDERS.map(({ name, title, uri }) => ({ name, title, uri, mimeType: MIME_TYPE })) } };
+      return result({ resources: [RESOURCE] });
     case "resources/templates/list":
-      return { result: { resourceTemplates: [] } };
+      return result({ resourceTemplates: [] });
     case "resources/read": {
-      const provider = PROVIDERS.find(({ uri }) => uri === params.uri);
-      if (!provider) return error(-32602, "Unknown resource URI");
-      const state = record(record(params._meta)?.[STATE_KEY]) ?? {};
-      const text = uiText(render, state, provider.variant);
-      return { result: { contents: [{ uri: provider.uri, mimeType: MIME_TYPE, text }] } };
+      if (typeof params.uri !== "string") return error(-32602, "Expected a resource URI");
+      if (params.uri !== RESOURCE.uri) return error(modern ? -32602 : -32002, "Resource not found", { uri: params.uri });
+      const text = uiText(render, record(meta?.[STATE_KEY]) ?? {});
+      return result({ contents: [{ uri: RESOURCE.uri, mimeType: MIME_TYPE, text }] });
     }
     default:
       return error(-32601, "Method not found");
   }
 }
-function handleJsonRpcLine(line, render, serverVersion = "1.0.0") {
+function handleJsonRpcLine(line, render, serverVersion = "2.0.0") {
   line = line.trim();
   if (!line) return null;
   const reply = (id2, body) => JSON.stringify({ jsonrpc: "2.0", id: id2, ...body });
@@ -2393,27 +2026,27 @@ var DEFAULT_PAINT = {
   underline: false
 };
 var SEMANTIC_RGB = {
-  primary: [60, 56, 54],
-  surface: [251, 241, 199],
-  accent: [7, 102, 120],
-  black: [40, 40, 40],
-  red: [157, 0, 6],
-  green: [66, 123, 88],
-  yellow: [181, 118, 20],
-  blue: [7, 102, 120],
-  magenta: [143, 63, 113],
-  cyan: [66, 123, 88],
-  white: [235, 219, 178],
-  "status-model": [7, 102, 120],
-  "status-path": [181, 118, 20],
-  "status-branch": [143, 63, 113],
-  "status-state": [175, 58, 3],
-  "status-usage": [121, 116, 14],
-  "status-limit": [7, 102, 120],
-  "status-metadata": [124, 111, 100],
-  "status-mode": [143, 63, 113],
-  "status-thread": [60, 56, 54],
-  "status-progress": [66, 123, 88]
+  primary: [205, 214, 244],
+  surface: [30, 30, 46],
+  accent: [137, 180, 250],
+  black: [30, 30, 46],
+  red: [243, 139, 168],
+  green: [166, 227, 161],
+  yellow: [249, 226, 175],
+  blue: [137, 180, 250],
+  magenta: [203, 166, 247],
+  cyan: [137, 220, 235],
+  white: [205, 214, 244],
+  "status-model": [137, 180, 250],
+  "status-path": [166, 227, 161],
+  "status-branch": [137, 220, 235],
+  "status-state": [249, 226, 175],
+  "status-usage": [203, 166, 247],
+  "status-limit": [250, 179, 135],
+  "status-metadata": [127, 132, 156],
+  "status-mode": [243, 139, 168],
+  "status-thread": [205, 214, 244],
+  "status-progress": [166, 227, 161]
 };
 function parseColor(color) {
   if (!color) return null;
@@ -2430,7 +2063,7 @@ function parseColor(color) {
 function charDisplayWidth(ch) {
   const cp = ch.codePointAt(0) ?? 0;
   if (cp === 0) return 0;
-  if (cp >= 4352 && cp <= 4447 || cp >= 11904 && cp <= 42191 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510) {
+  if (cp >= 4352 && cp <= 4447 || cp >= 11904 && cp <= 42191 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 131072 && cp <= 262141) {
     return 2;
   }
   return 1;
@@ -2456,37 +2089,60 @@ function makeSpaces(count, paint) {
   }
   return out;
 }
-function rowWidth(cells) {
+function cellsWidth(cells) {
   return cells.reduce((sum, c) => sum + c.width, 0);
 }
-function layoutElement(node, maxWidth, paint) {
-  if (node === null) return { rows: [], width: 0 };
+function measurePreferred(node) {
+  if (node === null) return 0;
   if (typeof node === "string") {
-    const lines = node.split("\n");
-    const rows = [];
-    let w = 0;
-    for (const line of lines) {
+    let maxW = 0;
+    for (const line of node.split("\n")) {
+      let w = 0;
+      for (const ch of line) {
+        w += charDisplayWidth(ch === "\xA0" ? " " : ch);
+      }
+      if (w > maxW) maxW = w;
+    }
+    return maxW;
+  }
+  if (node.type === "row") {
+    const kids = node.children.filter((c) => c !== null);
+    if (kids.length === 0) return 0;
+    const gap = node.props.gap;
+    let sum2 = 0;
+    for (let i = 0; i < kids.length; i++) {
+      if (i > 0) sum2 += gap;
+      sum2 += measurePreferred(kids[i]);
+    }
+    return sum2;
+  }
+  let sum = 0;
+  for (const child of node.children) {
+    sum += measurePreferred(child);
+  }
+  return sum;
+}
+function layoutNode(node, availWidth, isRoot, paint) {
+  if (node === null) return [];
+  if (typeof node === "string") {
+    if (node.length === 0) return [];
+    return node.split("\n").map((line) => {
       const cells = [];
-      let cw = 0;
       for (const ch of line) {
         const display = ch === "\xA0" ? " " : ch;
-        const dw = charDisplayWidth(display);
-        cells.push({ ch: display, width: dw, paint });
-        cw += dw;
+        cells.push({ ch: display, width: charDisplayWidth(display), paint });
       }
-      rows.push(cells);
-      if (cw > w) w = cw;
-    }
-    return { rows, width: w };
+      return cells;
+    });
   }
   if (node.type === "bold") {
-    return layoutInline(node.children, maxWidth, { ...paint, bold: true });
+    return layoutInline(node.children, availWidth, { ...paint, bold: true });
   }
   if (node.type === "italic") {
-    return layoutInline(node.children, maxWidth, { ...paint, italic: true });
+    return layoutInline(node.children, availWidth, { ...paint, italic: true });
   }
   if (node.type === "underline" || node.type === "link") {
-    return layoutInline(node.children, maxWidth, { ...paint, underline: true });
+    return layoutInline(node.children, availWidth, { ...paint, underline: true });
   }
   if (node.type === "text") {
     const nextPaint2 = {
@@ -2496,105 +2152,128 @@ function layoutElement(node, maxWidth, paint) {
       italic: node.props?.italic ?? paint.italic,
       underline: node.props?.underline ?? paint.underline
     };
-    return layoutInline(node.children, maxWidth, nextPaint2);
+    return layoutInline(node.children, availWidth, nextPaint2);
   }
-  const nextPaint = {
-    ...paint,
-    bg: node.props.background ?? paint.bg
-  };
   const gap = node.props.gap;
   const wrap = node.props.wrap ?? "nowrap";
-  const children = node.children.filter((c) => c !== null);
-  if (wrap === "wrap" && gap >= 1e3) {
-    const allRows = [];
-    let w = 0;
-    for (const child of children) {
-      const box = layoutElement(child, maxWidth, nextPaint);
-      for (const r of box.rows) {
-        allRows.push(r);
-        const rw = rowWidth(r);
-        if (rw > w) w = rw;
+  const justify = node.props.justify;
+  const nextPaint = { ...paint, bg: node.props.background ?? paint.bg };
+  const rawKids = node.children.filter((c) => c !== null);
+  if (rawKids.length === 0) return [];
+  const kids = [];
+  if (justify) {
+    let buf = [];
+    const flush = () => {
+      if (buf.length > 0) {
+        kids.push({ type: "text", children: buf });
+        buf = [];
+      }
+    };
+    for (const c of rawKids) {
+      if (typeof c === "string") buf.push(c);
+      else {
+        flush();
+        kids.push(c);
       }
     }
-    return { rows: allRows, width: w };
+    flush();
+  } else {
+    kids.push(...rawKids);
   }
-  const isTwoColFlex = wrap === "nowrap" && children.length === 2 && typeof children[0] !== "string" && children[0].type === "row" && children[0].props.gap >= 1e3;
-  if (isTwoColFlex) {
-    const rightBox = layoutElement(children[1], maxWidth, nextPaint);
-    const leftBudget = Math.max(16, maxWidth - gap - rightBox.width);
-    const leftBox = layoutElement(children[0], leftBudget, nextPaint);
-    const height = Math.max(leftBox.rows.length, rightBox.rows.length);
-    const rightStart = Math.max(leftBox.width + gap, maxWidth - rightBox.width);
-    const outRows2 = [];
-    let maxW2 = 0;
-    for (let y = 0; y < height; y++) {
-      const lr = leftBox.rows[y] ?? [];
-      const rr = rightBox.rows[y] ?? [];
-      const lw = rowWidth(lr);
-      const pad = Math.max(gap, rightStart - lw);
-      const combined = [...lr, ...makeSpaces(pad, nextPaint), ...rr];
-      const cw = rowWidth(combined);
-      if (cw > maxW2) maxW2 = cw;
-      outRows2.push(combined);
+  const pref = measurePreferred(node);
+  const boxW = isRoot ? availWidth : Math.min(availWidth, pref);
+  const groups = [];
+  if (wrap === "wrap") {
+    let cur = [];
+    let curW = 0;
+    for (const kid of kids) {
+      const kw = measurePreferred(kid);
+      if (cur.length > 0 && curW + gap + kw > boxW) {
+        groups.push(cur);
+        cur = [kid];
+        curW = kw;
+      } else {
+        if (cur.length > 0) curW += gap;
+        cur.push(kid);
+        curW += kw;
+      }
     }
-    return { rows: outRows2, width: maxW2 };
+    if (cur.length > 0) groups.push(cur);
+  } else {
+    groups.push(kids);
   }
-  const childBoxes = children.map((c) => layoutElement(c, maxWidth, nextPaint));
   const outRows = [];
-  let currentLine = [];
-  let currentW = 0;
-  let maxW = 0;
-  for (const box of childBoxes) {
-    if (box.rows.length === 0) continue;
-    const flat = box.rows[0] ?? [];
-    const bw = rowWidth(flat);
-    if (wrap === "wrap" && currentW > 0 && currentW + gap + bw > maxWidth) {
-      outRows.push(currentLine);
-      if (currentW > maxW) maxW = currentW;
-      currentLine = [...flat];
-      currentW = bw;
-    } else {
-      if (currentW > 0 && gap > 0) {
-        currentLine.push(...makeSpaces(gap, nextPaint));
-        currentW += gap;
+  for (const grp of groups) {
+    const rendered = grp.map((k) => layoutNode(k, boxW, false, nextPaint));
+    const maxH = Math.max(0, ...rendered.map((r) => r.length));
+    if (maxH === 0) continue;
+    const widths = rendered.map((r) => Math.max(0, ...r.map(cellsWidth)));
+    const totalKidsW = widths.reduce((sum, w) => sum + w, 0);
+    const totalBaseGap = gap * Math.max(0, grp.length - 1);
+    const spare = Math.max(0, boxW - totalKidsW - totalBaseGap);
+    let lead = 0;
+    const gaps = Array(Math.max(0, grp.length - 1)).fill(gap);
+    if (justify === "center") {
+      lead = Math.floor(spare / 2);
+    } else if (justify === "end") {
+      lead = spare;
+    } else if (justify === "between" && gaps.length > 0) {
+      let prev = 0;
+      for (let i = 0; i < gaps.length; i++) {
+        const nextCum = Math.round((i + 1) * spare / gaps.length);
+        gaps[i] = gaps[i] + (nextCum - prev);
+        prev = nextCum;
       }
-      currentLine.push(...flat);
-      currentW += bw;
+    }
+    for (let y = 0; y < maxH; y++) {
+      const line = [];
+      if (lead > 0) line.push(...makeSpaces(lead, nextPaint));
+      for (let i = 0; i < rendered.length; i++) {
+        if (i > 0 && gaps[i - 1] > 0) {
+          line.push(...makeSpaces(gaps[i - 1], nextPaint));
+        }
+        const rowCells = rendered[i][y] ?? [];
+        line.push(...rowCells);
+        const padW = widths[i] - cellsWidth(rowCells);
+        if (padW > 0 && i < rendered.length - 1) {
+          line.push(...makeSpaces(padW, nextPaint));
+        }
+      }
+      outRows.push(line);
     }
   }
-  if (currentLine.length > 0) {
-    outRows.push(currentLine);
-    if (currentW > maxW) maxW = currentW;
-  }
-  return { rows: outRows, width: maxW };
+  return outRows;
 }
-function layoutInline(children, maxWidth, paint) {
-  const outRows = [[]];
-  let maxW = 0;
-  for (const child of children) {
-    if (child === null) continue;
-    const box = layoutElement(child, maxWidth, paint);
-    for (let i = 0; i < box.rows.length; i++) {
-      if (i > 0) outRows.push([]);
-      const target = outRows[outRows.length - 1];
-      target.push(...box.rows[i]);
-      const w = rowWidth(target);
-      if (w > maxW) maxW = w;
+function layoutInline(children, availWidth, paint) {
+  const kids = children.filter((c) => c !== null);
+  if (kids.length === 0) return [];
+  const rows = [[]];
+  let anyContent = false;
+  for (const child of kids) {
+    const sub = layoutNode(child, availWidth, false, paint);
+    if (sub.length === 0) continue;
+    anyContent = true;
+    for (let i = 0; i < sub.length; i++) {
+      if (i > 0) rows.push([]);
+      rows[rows.length - 1].push(...sub[i]);
     }
   }
-  return { rows: outRows, width: maxW };
+  return anyContent ? rows : [];
 }
 function renderUiTreeToAnsi(tree, width2 = 112, canvasBg = null) {
   if (tree === null) return "";
   const basePaint = { ...DEFAULT_PAINT, bg: canvasBg };
-  const box = layoutElement(tree, width2, basePaint);
+  const rows = layoutNode(tree, width2, true, basePaint);
   const lines = [];
-  for (const cells of box.rows) {
+  for (const cells of rows) {
     let out = "";
     let active = null;
     let col = 0;
     for (const cell of cells) {
-      if (col + cell.width > width2) break;
+      if (col + cell.width > width2) {
+        out += "\u2026";
+        break;
+      }
       if (!active || !samePaint(active, cell.paint)) {
         out += paintToAnsi(cell.paint);
         active = cell.paint;
@@ -2616,227 +2295,168 @@ function renderUiTreeToAnsi(tree, width2 = 112, canvasBg = null) {
 }
 
 // src/cli/preview.ts
-var PALETTE_CANVAS_BG = {
-  "gruvbox-light": "#FBF1C7",
-  "gruvbox-dark": "#282828",
-  "catppuccin-latte": "#EFF1F5",
-  "catppuccin-mocha": "#1E1E2E",
-  "tokyo-night": "#1A1B26",
-  "rose-pine": "#191724",
-  nord: "#2E3440",
-  terminal: null
-};
-function createSampleContext(baseConfig, overrides = {}) {
-  const nowMs = Date.now();
-  const stateKind = overrides.state ?? "working";
-  const usedPct = overrides.usedPct ?? 38;
-  const usedTokens = Math.round(usedPct / 100 * 2e5);
+var ALL_SKINS = ["plain", "pill", "powerline", "bracket"];
+function sampleState() {
+  const nowSec = Math.floor(Date.now() / 1e3);
   return {
-    state: {
-      account: {
-        rate_limits: [
-          {
-            limit_id: "codex",
-            limit_name: "Codex",
-            primary_limit: { used_percent: 32, window_minutes: 300, resets_at: Math.floor(nowMs / 1e3) + 7200 },
-            secondary_limit: { used_percent: 64, window_minutes: 10080, resets_at: Math.floor(nowMs / 1e3) + 172800 }
-          }
-        ]
-      },
-      app: { cli_version: "0.172.0", display_mode: "standard" },
-      thread: {
-        id: "preview-thread-01",
-        name: "Codex Statusline Studio",
-        agent: { state: stateKind },
-        model: {
-          display_name: "GPT-6.2-Sol",
-          id: "gpt-6.2-sol",
-          provider: "custom",
-          reasoning_level: "max"
-        },
-        workspace: { cwd: "/workspace/codex-cometix" },
-        usage: {
-          context: {
-            context_window_size: 2e5,
-            used_tokens: usedTokens,
-            used_percentage: usedPct
-          },
-          total: {
-            total_input_tokens: 12e4,
-            cache_read_input_tokens: 112800,
-            cache_write_input_tokens: 2400,
-            other_input_tokens: 4800,
-            output_tokens: 6400
-          },
-          cost: { total_cost_usd: 0.42 }
+    app: { cli_version: "0.173.0", display_mode: "standard" },
+    config: { statusline_items: [] },
+    account: {
+      rate_limits: [
+        {
+          limit_id: "codex",
+          limit_name: null,
+          primary_limit: { used_percent: 68, window_minutes: 300, resets_at: nowSec + 9900 },
+          secondary_limit: { used_percent: 28, window_minutes: 10080, resets_at: nowSec + 35e4 }
         }
-      }
+      ]
     },
-    config: baseConfig,
-    variant: overrides.variant ?? "standard",
+    thread: {
+      id: "preview-v2-thread",
+      name: "codex-cometix v2 preview",
+      agent: { state: "working" },
+      model: {
+        id: "gpt-6.2-sol",
+        display_name: "GPT-6.2-Sol",
+        provider: "openai",
+        reasoning_level: "xhigh"
+      },
+      workspace: { cwd: "D:/worktrees/PhasedddSkill/refactor-cometix-v2" },
+      approval: { policy: "on-request", reviewer: "user" },
+      permissions: {
+        display_name: "default",
+        type: "managed",
+        file_system: { type: "restricted" },
+        network: "restricted"
+      },
+      usage: {
+        context: {
+          context_window_size: 2e5,
+          used_tokens: 124e3,
+          used_percentage: 62
+        },
+        total: {
+          total_input_tokens: 124e3,
+          cache_read_input_tokens: 114080,
+          cache_write_input_tokens: 0,
+          other_input_tokens: 9920,
+          output_tokens: 8420
+        },
+        cost: { total_cost_usd: 1.42 }
+      }
+    }
+  };
+}
+function buildSampleContext(config) {
+  const nowMs = Date.now();
+  return {
+    state: sampleState(),
+    config,
     nowMs,
     git: {
       isRepo: true,
-      branch: "feat/cometix-whale",
+      branch: "refactor/cometix-v2",
       detached: false,
       dirty: true,
-      staged: true,
-      untracked: false,
+      staged: false,
+      untracked: true,
       ahead: 2,
       behind: 0,
       added: 148,
-      deleted: 23,
-      worktree: false,
+      deleted: 39,
+      worktree: true,
       updatedAt: nowMs
     },
     context: {
-      usedPct,
-      remainingPct: 100 - usedPct,
-      usedTokens,
-      windowSize: 2e5,
-      sparklineSamples: [18e3, 26e3, 39e3, 48e3, 58e3, 66e3, usedTokens],
-      deltaTokens: 1e4
+      usedPct: 62,
+      remainingPct: 38,
+      usedTokens: 124e3,
+      windowSize: 2e5
     },
     cache: {
-      hitPct: 94,
-      cachedTokens: 112800,
-      totalInputTokens: 12e4
+      hitPct: 92,
+      cachedTokens: 114080,
+      totalInputTokens: 124e3
     },
     quotas: [
       {
         label: "5h",
-        usedPct: 32,
-        remainingPct: 68,
+        usedPct: 68,
+        remainingPct: 32,
+        elapsedPct: 45,
         windowMinutes: 300,
-        resetsAt: Math.floor(nowMs / 1e3) + 7200,
-        resetText: "16:44",
-        paceDeltaPct: -8
+        resetsAt: Math.floor(nowMs / 1e3) + 9900,
+        resetText: "14:30",
+        paceDeltaPct: 23
       },
       {
         label: "7d",
-        usedPct: 64,
-        remainingPct: 36,
+        usedPct: 28,
+        remainingPct: 72,
+        elapsedPct: 42,
         windowMinutes: 10080,
-        resetsAt: Math.floor(nowMs / 1e3) + 172800,
-        resetText: "Sat 16:08",
-        paceDeltaPct: 14
+        resetsAt: Math.floor(nowMs / 1e3) + 35e4,
+        resetText: "Thu 09:00",
+        paceDeltaPct: -14
       }
     ],
     cost: {
-      sessionUsd: 0.42,
-      todayUsd: 1.85,
+      sessionUsd: 1.42,
+      todayUsd: 6.51,
       estimated: false
     },
     timing: {
-      turnElapsedSec: stateKind === "working" || stateKind === "thinking" ? 14 : null,
-      sessionElapsedSec: 492,
-      outputTps: stateKind === "working" ? 86 : null
+      turnElapsedSec: 47,
+      sessionElapsedSec: 812
     },
-    animationTick: overrides.tick ?? 0
+    animationTick: 0
   };
 }
-function renderCard(title, ctx, width2, paintCanvas = true) {
+function printCard(title, config, width2) {
+  const ctx = buildSampleContext(config);
   const tree = renderStatusline(ctx);
   const stats = inspectUiTree(tree);
-  const badge = stats.valid ? `${stats.nodes}/256 nodes \xB7 ${stats.jsonBytes}B` : `INVALID: ${stats.reason}`;
-  const header = `\x1B[2m\u2500\u2500 ${title}  (${badge}) \u2500\u2500\x1B[0m`;
-  const canvasBg = paintCanvas ? PALETTE_CANVAS_BG[ctx.config.palette] : null;
-  const rendered = renderUiTreeToAnsi(tree, width2, canvasBg);
-  return `${header}
-${rendered}
-`;
+  const palette = getPalette(config.palette);
+  const bg = palette.surface.startsWith("#") ? palette.surface : null;
+  const ansi = renderUiTreeToAnsi(tree, width2, bg);
+  console.log(
+    `\x1B[1m${title}\x1B[0m  \x1B[2m[nodes ${stats.nodes}/256 \xB7 depth ${stats.maxDepth}/16 \xB7 ${stats.jsonBytes}B \xB7 valid=${stats.valid}]\x1B[0m`
+  );
+  console.log(ansi);
+  console.log();
 }
-async function runPreview(baseConfig, opts) {
-  const width2 = opts.width ?? Math.min(116, Math.max(76, (process.stdout.columns ?? 110) - 2));
-  const cfg = {
+async function runPreview(baseConfig, options = {}) {
+  const width2 = options.width ?? Math.max(84, Math.min(124, process.stdout.columns || 116));
+  const eggLink = options.eggLabel && options.eggHref ? { label: options.eggLabel, href: options.eggHref } : baseConfig.eggLink;
+  const merged = {
     ...baseConfig,
-    skin: opts.skin ?? baseConfig.skin,
-    palette: opts.palette ?? baseConfig.palette
+    preset: options.preset ?? baseConfig.preset,
+    skin: options.skin ?? baseConfig.skin,
+    palette: options.palette ?? baseConfig.palette,
+    glyphs: options.glyphs ?? baseConfig.glyphs,
+    contextWidget: options.contextWidget ?? baseConfig.contextWidget,
+    eggLink
   };
-  if (opts.animate) {
-    const totalBeats = 12;
-    process.stdout.write("\x1B[?25l");
-    try {
-      for (let step = 0; step < totalBeats; step++) {
-        const isDance = step >= 3;
-        const tick = isDance ? step - 3 : step;
-        const frameName = isDance ? WHALE_DANCE_FRAMES[tick % WHALE_DANCE_FRAMES.length].name : WHALE_IDLE_FRAMES[tick % WHALE_IDLE_FRAMES.length].name;
-        const ctx = createSampleContext(cfg, {
-          variant: "whale",
-          state: isDance ? "working" : "ready",
-          usedPct: isDance ? 42 + tick * 4 : 38,
-          tick
-        });
-        if (step > 0) {
-          process.stdout.write("\x1B[4A\x1B[J");
-        }
-        process.stdout.write(
-          renderCard(
-            `LIVE 1FPS [${isDance ? "WORKING \xB7 \u300A\u843D\u6CEA\u300B\u70ED\u821E" : "IDLE \xB7 \u6478\u9C7C\u5410\u6CE1\u6CE1"}] ${frameName}`,
-            ctx,
-            width2
-          )
-        );
-        await new Promise((r) => setTimeout(r, 900));
-      }
-    } finally {
-      process.stdout.write("\x1B[?25h");
+  console.log(`
+\x1B[1mcodex-cometix v2 preview\x1B[0m  (width=${width2})
+`);
+  if (options.allSkins) {
+    for (const skin of ALL_SKINS) {
+      printCard(`skin=${skin} \xB7 palette=${merged.palette} \xB7 preset=${merged.preset}`, { ...merged, skin }, width2);
     }
     return;
   }
-  if (opts.frames) {
-    console.log(renderCard("WHALE IDLE \xB7 \u6478\u9C7C\u5410\u6CE1\u6CE1", createSampleContext(cfg, { variant: "whale", state: "ready", tick: 0 }), width2));
-    for (let i = 0; i < WHALE_DANCE_FRAMES.length; i++) {
-      console.log(
-        renderCard(
-          `WHALE BEAT ${i + 1}/8 \xB7 ${WHALE_DANCE_FRAMES[i].name}`,
-          createSampleContext(cfg, { variant: "whale", state: "working", usedPct: 35 + i * 7, tick: i }),
-          width2
-        )
-      );
+  if (options.allPalettes) {
+    for (const palette of PALETTE_IDS) {
+      printCard(`palette=${palette} \xB7 skin=${merged.skin}`, { ...merged, palette }, width2);
     }
     return;
   }
-  if (opts.allSkins) {
-    const skins = ["editorial", "pill", "plain"];
-    for (const skin of skins) {
-      console.log(
-        renderCard(
-          `skin=${skin} \xB7 palette=${cfg.palette} \xB7 ${opts.variant}`,
-          createSampleContext({ ...cfg, skin }, { variant: opts.variant, state: "working", tick: 0 }),
-          width2
-        )
-      );
-    }
-    return;
-  }
-  if (opts.allPalettes) {
-    const palettes = [
-      "gruvbox-light",
-      "gruvbox-dark",
-      "catppuccin-latte",
-      "catppuccin-mocha",
-      "tokyo-night",
-      "rose-pine",
-      "nord",
-      "terminal"
-    ];
-    for (const palette of palettes) {
-      console.log(
-        renderCard(
-          `palette=${palette} \xB7 skin=${cfg.skin}`,
-          createSampleContext({ ...cfg, palette }, { variant: opts.variant, state: "working", tick: 1 }),
-          width2
-        )
-      );
-    }
-    return;
-  }
-  console.log(renderCard(`Standard \xB7 skin=${cfg.skin} \xB7 palette=${cfg.palette} (ready)`, createSampleContext(cfg, { variant: "standard", state: "ready", usedPct: 24, tick: 0 }), width2));
-  console.log(renderCard(`Standard \xB7 skin=${cfg.skin} \xB7 palette=${cfg.palette} (working \xB7 high ctx)`, createSampleContext(cfg, { variant: "standard", state: "working", usedPct: 78, tick: 2 }), width2));
-  console.log(renderCard(`DS Fat Fish \xB7 Idle \u6478\u9C7C\u5410\u6CE1\u6CE1`, createSampleContext(cfg, { variant: "whale", state: "ready", usedPct: 24, tick: 0 }), width2));
-  console.log(renderCard(`DS Fat Fish \xB7 Working \u300A\u843D\u6CEA\u300BBeat 1 (\u6211\u771F\u7684\u7279\u522B\u7231\u4F60)`, createSampleContext(cfg, { variant: "whale", state: "working", usedPct: 52, tick: 0 }), width2));
-  console.log(renderCard(`DS Fat Fish \xB7 Working \u300A\u843D\u6CEA\u300BBeat 4 (\u4E3A\u4EC0\u4E48\u4F60\u5728\u6D41\u6CEA)`, createSampleContext(cfg, { variant: "whale", state: "working", usedPct: 68, tick: 3 }), width2));
+  printCard(
+    `preset=${merged.preset} \xB7 skin=${merged.skin} \xB7 palette=${merged.palette} \xB7 ctx=${merged.contextWidget}`,
+    merged,
+    width2
+  );
 }
 
 // src/cli/installer.ts
@@ -2919,7 +2539,7 @@ function readKey(source, start) {
     end += 1;
   } while (true);
 }
-function readValue(source, start, inline2) {
+function readValue(source, start, inline) {
   const closing = [];
   let end = start;
   for (let pos = start; pos < source.length; pos += 1) {
@@ -2929,7 +2549,7 @@ function readValue(source, start, inline2) {
       pos = end - 1;
       continue;
     }
-    if (closing.length === 0 && (char === "#" || char === "\n" || char === "\r" || inline2 && (char === "," || char === "}"))) break;
+    if (closing.length === 0 && (char === "#" || char === "\n" || char === "\r" || inline && (char === "," || char === "}"))) break;
     if (char === "#") {
       pos = lineEnd(source, pos) - 1;
       continue;
@@ -2943,17 +2563,17 @@ function readValue(source, start, inline2) {
   if (end === start || closing.length) throw new SyntaxError(`Incomplete TOML value at offset ${start}`);
   return { start, end };
 }
-function readAssignment(source, start, scope, inline2) {
+function readAssignment(source, start, scope, inline) {
   const key = readKey(source, start);
   if (source[key.end] !== "=") throw new SyntaxError(`Expected TOML assignment at offset ${key.end}`);
-  const value = readValue(source, skipSpaces(source, key.end + 1), inline2);
+  const value = readValue(source, skipSpaces(source, key.end + 1), inline);
   return {
     path: [...scope, ...key.path],
     scope,
     value,
     start,
     outerStart: start,
-    end: inline2 ? value.end : lineEnd(source, value.end)
+    end: inline ? value.end : lineEnd(source, value.end)
   };
 }
 function scanToml(source) {
@@ -3032,14 +2652,14 @@ function editAll(source, edits) {
   }
   return source;
 }
-function commentsIn(source, span2) {
+function commentsIn(source, span) {
   let text = "";
-  for (let pos = span2.start; pos < span2.end; pos += 1) {
+  for (let pos = span.start; pos < span.end; pos += 1) {
     if (source[pos] === '"' || source[pos] === "'") {
       pos = quotedEnd(source, pos) - 1;
     } else if (source[pos] === "#") {
-      const start = Math.max(span2.start, source.lastIndexOf("\n", pos - 1) + 1);
-      const end = Math.min(span2.end, lineEnd(source, pos));
+      const start = Math.max(span.start, source.lastIndexOf("\n", pos - 1) + 1);
+      const end = Math.min(span.end, lineEnd(source, pos));
       text += source.slice(start, skipSpaces(source, start)) + source.slice(pos, end);
       pos = end - 1;
     }
@@ -3181,7 +2801,7 @@ function installStatusline(options) {
   const current = readConfig(configPath);
   const next = updateCodexConfigToml(current, {
     serverName: ENTRYPOINTS.SERVER_NAME,
-    toolName: options.defaultVariant === "whale" ? ENTRYPOINTS.WHALE_TOOL : ENTRYPOINTS.STANDARD_TOOL,
+    toolName: ENTRYPOINTS.TOOL_NAME,
     nodePath: resolveStableNodePath(options.nodePath),
     bundlePath: resolve3(options.bundlePath),
     removeLegacyServers: options.removeLegacyPython ? [LEGACY_SERVER] : []
@@ -3217,22 +2837,22 @@ function parseFlagValue(args, flag) {
   return prefixed ? prefixed.slice(flag.length + 1) : void 0;
 }
 function printHelp() {
-  console.log(`codex-cometix \u2014 Custom Codex CLI Statusline (Dual-Line Studio & DS Fat Fish Edition)
+  console.log(`codex-cometix v2 \u2014 CCometixLine-aligned Custom Statusline for Codex CLI (v0.173.0+)
 
 Usage:
-  codex-cometix                           Start stdio MCP statusline server (for Codex CLI)
+  codex-cometix                           Start stdio MCP statusline server (2026-07-28 + 2025-06-18)
   codex-cometix preview [options]         Preview statusline directly in terminal
-    --whale                               Preview DS Fat Fish edition
-    --animate                             Play live 1 FPS idle -> \u300A\u843D\u6CEA\u300B dance animation
-    --frames                              Print all 8 \u300A\u843D\u6CEA\u300B dance beats statically
-    --all-skins                           Compare editorial, pill, and plain skins
-    --all-palettes                        Compare all 8 curated light/dark palettes
-    --skin <editorial|pill|plain>         Override skin
-    --palette <name>                      Override palette (default: gruvbox-light)
+    --preset <default|minimal>            Override layout preset (2-line default / 1-line minimal)
+    --skin <plain|pill|powerline|bracket> Override skin
+    --palette <name>                      Override palette (default: terminal)
+    --glyphs <nerd|unicode|ascii>         Override glyph tier
+    --context <bar|gauge|text>            Override context widget form
+    --egg-label <text> --egg-href <url>   Preview optional rightmost hyperlink slot
+    --all-skins                           Compare all 4 skins
+    --all-palettes                        Compare all 10 palettes
     --width <cols>                        Simulate terminal width
-  codex-cometix install [--standard|--whale] [--clean-legacy]
-                                          Configure ~/.codex/config.toml automatically
-  codex-cometix uninstall                 Remove codex-cometix from ~/.codex/config.toml
+  codex-cometix install [--clean-legacy]  Configure $CODEX_HOME/config.toml automatically
+  codex-cometix uninstall                 Remove codex-cometix from $CODEX_HOME/config.toml
 `);
 }
 async function main() {
@@ -3248,9 +2868,10 @@ async function main() {
       ledger.flushSync();
     });
     startMcpServer({
-      render: (state, variant) => {
+      serverVersion: "2.0.0",
+      render: (state) => {
         const config = configLoader.get();
-        const ctx = tracker.buildRenderContext(state, config, variant);
+        const ctx = tracker.buildRenderContext(state, config);
         return renderStatusline(ctx);
       }
     });
@@ -3263,18 +2884,18 @@ async function main() {
   if (cmd === "preview") {
     const configLoader = new ConfigLoader();
     const loaded = configLoader.get();
-    const skin = parseFlagValue(args, "--skin");
-    const palette = parseFlagValue(args, "--palette");
     const widthRaw = parseFlagValue(args, "--width");
     const width2 = widthRaw ? Number.parseInt(widthRaw, 10) : void 0;
     await runPreview(loaded ?? DEFAULT_CONFIG, {
-      variant: args.includes("--whale") ? "whale" : "standard",
-      skin,
-      palette,
+      preset: parseFlagValue(args, "--preset"),
+      skin: parseFlagValue(args, "--skin"),
+      palette: parseFlagValue(args, "--palette"),
+      glyphs: parseFlagValue(args, "--glyphs"),
+      contextWidget: parseFlagValue(args, "--context"),
+      eggLabel: parseFlagValue(args, "--egg-label"),
+      eggHref: parseFlagValue(args, "--egg-href"),
       allSkins: args.includes("--all-skins"),
       allPalettes: args.includes("--all-palettes"),
-      animate: args.includes("--animate"),
-      frames: args.includes("--frames"),
       width: width2 && !Number.isNaN(width2) ? width2 : void 0
     });
     return;
@@ -3282,17 +2903,15 @@ async function main() {
   if (cmd === "install") {
     const currentFile = fileURLToPath(import.meta.url);
     const bundlePath = currentFile.endsWith(".mjs") ? currentFile : path.resolve(path.dirname(currentFile), "../dist/index.mjs");
-    const defaultVariant = args.includes("--standard") ? "standard" : "whale";
     const result = installStatusline({
       bundlePath,
-      defaultVariant,
       removeLegacyPython: args.includes("--clean-legacy")
     });
-    console.log(`Installed codex-cometix (${defaultVariant}) -> ${result.configPath}`);
+    console.log(`Installed codex-cometix (v2) -> ${result.configPath}`);
     if (result.removedLegacyFile) {
-      console.log("Removed legacy ~/.codex/statuslines/session-status.py");
+      console.log("Removed legacy session-status.py");
     }
-    console.log("Restart Codex CLI or run /statusline to switch between Standard and DS Fat Fish editions.");
+    console.log("Restart Codex CLI or run /statusline to activate Cometix \xB7 Statusline.");
     return;
   }
   if (cmd === "uninstall") {

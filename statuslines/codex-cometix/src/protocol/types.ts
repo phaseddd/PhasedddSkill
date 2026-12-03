@@ -1,10 +1,10 @@
 /**
- * Exact Codex CLI v0.171+ / v0.172+ custom statusline wire contract
- * plus shared internal interfaces between collectors, config, MCP server, and design renderer.
+ * Exact Codex CLI v0.173.0 custom statusline wire contract
+ * plus shared internal interfaces between protocol, collectors, config, design, and CLI.
  */
 
 // ---------------------------------------------------------------------------
-// Codex Wire Types (mirrors codex-rs/skills/.../references/statusline.d.ts)
+// Codex Wire Types (mirrors codex-rs/skills/.system/create-statusline/references/statusline.d.ts)
 // ---------------------------------------------------------------------------
 
 export type HexRgb = `#${string}`;
@@ -37,6 +37,7 @@ export type Color = ThemeColor | AnsiColor | StatusColor | HexRgb;
 
 export type TextWeight = "normal" | "bold";
 export type RowWrap = "nowrap" | "wrap";
+export type RowJustify = "start" | "center" | "end" | "between";
 
 export interface TextProps {
   color?: Color | null;
@@ -54,6 +55,7 @@ export interface RowProps {
   gap: number;
   background?: Color | null;
   wrap?: RowWrap;
+  justify?: RowJustify;
 }
 
 export type UiElement =
@@ -68,6 +70,36 @@ export type UiElement =
 export type UiTree = UiElement | null;
 
 export type RunState = "starting" | "ready" | "working" | "waiting" | "thinking";
+
+export type ApprovalPolicy = "untrusted" | "on-request" | "granular" | "never";
+export type ApprovalReviewer = "user" | "auto-review";
+
+export interface Approval {
+  policy: ApprovalPolicy;
+  reviewer: ApprovalReviewer;
+}
+
+export type FileSystemAccess = { type: "restricted" } | { type: "unrestricted" };
+
+export type Permissions =
+  | {
+      display_name: string;
+      profile_id?: string;
+      type: "managed";
+      file_system: FileSystemAccess;
+      network: "restricted" | "enabled";
+    }
+  | {
+      display_name: string;
+      profile_id?: string;
+      type: "disabled";
+    }
+  | {
+      display_name: string;
+      profile_id?: string;
+      type: "external";
+      network: "restricted" | "enabled";
+    };
 
 export interface RateLimitWindow {
   used_percent: number;
@@ -129,8 +161,8 @@ export interface ThreadState {
   model: ModelInfo;
   workspace: { cwd: string };
   usage: UsageInfo;
-  approval?: { policy: string; reviewer: string };
-  permissions?: { display_name: string; type: string; [key: string]: unknown };
+  approval?: Approval;
+  permissions?: Permissions;
 }
 
 export interface StatuslineState {
@@ -149,19 +181,35 @@ export const CODEX_LIMITS = {
   MAX_TEXT_BYTES: 16 * 1024,
   MAX_NODES: 256,
   MAX_DEPTH: 16,
+  MAX_LINK_HREF_BYTES: 8 * 1024,
 } as const;
 
 export const ENTRYPOINTS = {
   SERVER_NAME: "codex-cometix",
-  STANDARD_TOOL: "statusline",
-  STANDARD_TITLE: "Cometix Studio · 双行仪表盘",
-  STANDARD_URI: "ui://codex-cometix/standard",
-  WHALE_TOOL: "statusline-whale",
-  WHALE_TITLE: "Cometix Studio · DS大肥鱼热舞版",
-  WHALE_URI: "ui://codex-cometix/whale",
+  TOOL_NAME: "statusline",
+  TOOL_TITLE: "Cometix · Statusline",
+  RESOURCE_URI: "ui://codex-cometix/statusline",
 } as const;
 
-export type RenderVariant = "standard" | "whale";
+export const MCP_VERSIONS = {
+  MODERN: "2026-07-28",
+  LEGACY: "2025-06-18",
+  SUPPORTED: ["2026-07-28", "2025-06-18"] as const,
+} as const;
+
+const VALID_JUSTIFY: ReadonlySet<string> = new Set(["start", "center", "end", "between"]);
+
+export function isValidLinkHref(href: unknown): href is string {
+  if (typeof href !== "string" || !href) return false;
+  if (Buffer.byteLength(href, "utf8") > CODEX_LIMITS.MAX_LINK_HREF_BYTES) return false;
+  if (/[\p{Cc}\p{Cs}]/u.test(href)) return false;
+  try {
+    const parsed = new URL(href);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export interface TreeStats {
   nodes: number;
@@ -189,8 +237,30 @@ export function inspectUiTree(tree: UiTree): TreeStats {
     nodes += 1;
     if (current.depth > maxDepth) maxDepth = current.depth;
     if (typeof current.node === "string") {
+      if (/\p{Cs}/u.test(current.node)) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: "Invalid lone surrogate in text leaf",
+        };
+      }
       textBytes += Buffer.byteLength(current.node, "utf8");
       continue;
+    }
+    if (current.node.type === "link") {
+      if (!isValidLinkHref(current.node.props?.href)) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: `Invalid link href: ${String(current.node.props?.href)}`,
+        };
+      }
     }
     if (current.node.type === "row") {
       const gap = current.node.props.gap;
@@ -202,6 +272,17 @@ export function inspectUiTree(tree: UiTree): TreeStats {
           jsonBytes,
           valid: false,
           reason: `Invalid row gap: ${String(gap)}`,
+        };
+      }
+      const justify = current.node.props.justify;
+      if (justify !== undefined && !VALID_JUSTIFY.has(justify)) {
+        return {
+          nodes,
+          maxDepth,
+          textBytes,
+          jsonBytes,
+          valid: false,
+          reason: `Invalid row justify: ${String(justify)}`,
         };
       }
     }
@@ -228,23 +309,33 @@ export function inspectUiTree(tree: UiTree): TreeStats {
 }
 
 // ---------------------------------------------------------------------------
-// Shared Configuration & Collector Contracts
+// Shared Configuration & Collector Contracts (v2)
 // ---------------------------------------------------------------------------
 
-export type SkinId = "editorial" | "pill" | "plain";
+export type PresetId = "default" | "minimal";
+
+export type SkinId = "plain" | "pill" | "powerline" | "bracket";
 
 export type PaletteId =
-  | "gruvbox-light"
-  | "gruvbox-dark"
-  | "catppuccin-latte"
+  | "terminal"
   | "catppuccin-mocha"
+  | "catppuccin-latte"
   | "tokyo-night"
   | "rose-pine"
+  | "gruvbox-dark"
+  | "gruvbox-light"
   | "nord"
-  | "terminal";
+  | "cometix-dark"
+  | "cometix-light";
 
 export type GlyphMode = "nerd" | "unicode" | "ascii";
 export type PercentMode = "used" | "remaining";
+export type ContextWidget = "bar" | "gauge" | "text";
+
+export interface EggLinkConfig {
+  label: string;
+  href: string;
+}
 
 export interface ModelPriceRate {
   inputPerMillion: number;
@@ -253,21 +344,27 @@ export interface ModelPriceRate {
 }
 
 export interface UserConfig {
+  preset: PresetId;
   skin: SkinId;
   palette: PaletteId;
   glyphs: GlyphMode;
   percentMode: PercentMode;
+  contextWidget: ContextWidget;
   barWidth: number;
   quotaBarWidth: number;
+  eggLink: EggLinkConfig | null;
   modules: {
+    runState: boolean;
+    permissions: boolean;
+    dir: boolean;
     git: boolean;
+    gitLines: boolean;
     cache: boolean;
-    sparkline: boolean;
+    quotas: boolean;
+    paceBar: boolean;
     cost: boolean;
     todayCost: boolean;
     timer: boolean;
-    tps: boolean;
-    quotas: boolean;
   };
   pricingOverrides: Record<string, ModelPriceRate>;
 }
@@ -291,6 +388,8 @@ export interface QuotaMetric {
   label: "5h" | "7d";
   usedPct: number;
   remainingPct: number;
+  /** Elapsed fraction of window in 0..100, null if window/resetsAt unavailable */
+  elapsedPct: number | null;
   windowMinutes: number;
   resetsAt: number | null;
   resetText: string | null;
@@ -298,16 +397,17 @@ export interface QuotaMetric {
   paceDeltaPct: number | null;
 }
 
+export type CostSource = "native" | "estimated";
+
 export interface CostMetric {
-  sessionUsd: number;
-  todayUsd: number;
+  sessionUsd: number | null;
+  todayUsd: number | null;
   estimated: boolean;
 }
 
 export interface RenderContext {
   state: StatuslineState;
   config: UserConfig;
-  variant: RenderVariant;
   nowMs: number;
   git: GitSnapshot | null;
   context: {
@@ -315,8 +415,6 @@ export interface RenderContext {
     remainingPct: number | null;
     usedTokens: number | null;
     windowSize: number | null;
-    sparklineSamples: number[];
-    deltaTokens: number | null;
   };
   cache: {
     hitPct: number | null;
@@ -324,11 +422,10 @@ export interface RenderContext {
     totalInputTokens: number;
   };
   quotas: QuotaMetric[];
-  cost: CostMetric | null;
+  cost: CostMetric;
   timing: {
     turnElapsedSec: number | null;
     sessionElapsedSec: number;
-    outputTps: number | null;
   };
   animationTick: number;
 }

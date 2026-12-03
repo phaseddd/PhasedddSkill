@@ -1,7 +1,7 @@
 {
   "name": "codex-statusline-cometix",
-  "version": "1.0.0",
-  "description": "A bespoke CCometixLine-inspired custom statusline MCP server for Codex CLI (v0.171+) with precision dual-line aesthetics and an optional dancing DeepSeek Fat Fish pixel edition.",
+  "version": "2.0.0",
+  "description": "CCometixLine-aligned custom statusline MCP server for Codex CLI (v0.173.0+) supporting MCP 2026-07-28 and 2025-06-18.",
   "type": "module",
   "bin": {
     "codex-cometix": "./dist/index.mjs"
@@ -12,7 +12,6 @@
     "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/index.mjs --banner:js=\"#!/usr/bin/env node\"",
     "test": "esbuild test/*.test.ts --bundle --platform=node --target=node20 --format=esm --outdir=.test-dist && node --test .test-dist/*.test.js",
     "preview": "npm run build && node dist/index.mjs preview",
-    "preview:whale": "npm run build && node dist/index.mjs preview --whale --animate",
     "check": "npm run typecheck && npm run build && npm test"
   },
   "engines": {

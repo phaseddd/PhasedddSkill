@@ -1,15 +1,20 @@
 import {
   inspectUiTree,
+  normalizeEggLink,
   type ContextWidget,
+  type EggLinkConfig,
   type GlyphMode,
   type PaletteId,
   type PresetId,
+  type QuotaBarStyle,
+  type QuotaMetric,
   type RenderContext,
   type SkinId,
   type StatuslineState,
   type UserConfig,
 } from "../protocol/types.js";
-import { getPalette, PALETTE_IDS } from "../design/palettes.js";
+import { computeQuotaMetrics } from "../collectors/session-tracker.js";
+import { DARK_PALETTE_IDS, getPalette, LIGHT_PALETTE_IDS } from "../design/palettes.js";
 import { renderStatusline } from "../design/renderer.js";
 import { renderUiTreeToAnsi } from "./ansi.js";
 
@@ -19,33 +24,44 @@ export interface PreviewOptions {
   palette?: PaletteId;
   glyphs?: GlyphMode;
   contextWidget?: ContextWidget;
+  quotaBar?: QuotaBarStyle;
   eggLabel?: string;
   eggHref?: string;
+  noEgg?: boolean;
+  all?: boolean;
   allSkins?: boolean;
   allPalettes?: boolean;
+  light?: boolean;
+  card?: boolean;
   width?: number;
 }
 
 const ALL_SKINS: readonly SkinId[] = ["plain", "pill", "powerline", "bracket"];
 
-function sampleState(): StatuslineState {
-  const nowSec = Math.floor(Date.now() / 1000);
+const DEMO_EGG_LINK: EggLinkConfig = {
+  label: "摸大肥鱼",
+  href: "http://127.0.0.1:49152/dance",
+};
+
+function sampleState(nowSec: number): StatuslineState {
+  const primaryResetsAt = nowSec + 11_700; // ~3h15m left in 5h window (35% elapsed)
+  const secondaryResetsAt = nowSec + 338_400; // ~3.9d left in 7d window (~44% elapsed)
   return {
-    app: { cli_version: "0.173.0", display_mode: "standard" },
+    app: { cli_version: "0.175.0", display_mode: "standard" },
     config: { statusline_items: [] },
     account: {
       rate_limits: [
         {
           limit_id: "codex",
           limit_name: null,
-          primary_limit: { used_percent: 68, window_minutes: 300, resets_at: nowSec + 9900 },
-          secondary_limit: { used_percent: 28, window_minutes: 10080, resets_at: nowSec + 350_000 },
+          primary_limit: { used_percent: 38, window_minutes: 300, resets_at: primaryResetsAt },
+          secondary_limit: { used_percent: 41, window_minutes: 10080, resets_at: secondaryResetsAt },
         },
       ],
     },
     thread: {
-      id: "preview-v2-thread",
-      name: "codex-cometix v2 preview",
+      id: "preview-codex-cometix",
+      name: "codex-cometix preview",
       agent: { state: "working" },
       model: {
         id: "gpt-6.2-sol",
@@ -53,7 +69,7 @@ function sampleState(): StatuslineState {
         provider: "openai",
         reasoning_level: "xhigh",
       },
-      workspace: { cwd: "D:/worktrees/PhasedddSkill/refactor-cometix-v2" },
+      workspace: { cwd: "D:/PhasedddSkill" },
       approval: { policy: "on-request", reviewer: "user" },
       permissions: {
         display_name: "default",
@@ -63,27 +79,30 @@ function sampleState(): StatuslineState {
       },
       usage: {
         context: {
-          context_window_size: 200_000,
-          used_tokens: 124_000,
-          used_percentage: 62,
+          context_window_size: 512_000,
+          used_tokens: 311_000,
+          used_percentage: 61,
         },
         total: {
-          total_input_tokens: 124_000,
-          cache_read_input_tokens: 114_080,
+          total_input_tokens: 311_000,
+          cache_read_input_tokens: 304_780,
           cache_write_input_tokens: 0,
-          other_input_tokens: 9_920,
-          output_tokens: 8_420,
+          other_input_tokens: 6_220,
+          output_tokens: 14_200,
         },
-        cost: { total_cost_usd: 1.42 },
+        cost: { total_cost_usd: 4.49 },
       },
     },
   };
 }
 
-function buildSampleContext(config: UserConfig): RenderContext {
-  const nowMs = Date.now();
+function buildSampleContext(config: UserConfig, nowMs: number): RenderContext {
+  const nowSec = Math.floor(nowMs / 1000);
+  const state = sampleState(nowSec);
+  const quotas: QuotaMetric[] = computeQuotaMetrics(state.account?.rate_limits, nowMs);
+
   return {
-    state: sampleState(),
+    state,
     config,
     nowMs,
     git: {
@@ -101,57 +120,68 @@ function buildSampleContext(config: UserConfig): RenderContext {
       updatedAt: nowMs,
     },
     context: {
-      usedPct: 62,
-      remainingPct: 38,
-      usedTokens: 124_000,
-      windowSize: 200_000,
+      usedPct: 61,
+      remainingPct: 39,
+      usedTokens: 311_000,
+      windowSize: 512_000,
     },
     cache: {
-      hitPct: 92,
-      cachedTokens: 114_080,
-      totalInputTokens: 124_000,
+      hitPct: 98,
+      cachedTokens: 304_780,
+      totalInputTokens: 311_000,
     },
-    quotas: [
-      {
-        label: "5h",
-        usedPct: 68,
-        remainingPct: 32,
-        elapsedPct: 45,
-        windowMinutes: 300,
-        resetsAt: Math.floor(nowMs / 1000) + 9900,
-        resetText: "14:30",
-        paceDeltaPct: 23,
-      },
-      {
-        label: "7d",
-        usedPct: 28,
-        remainingPct: 72,
-        elapsedPct: 42,
-        windowMinutes: 10080,
-        resetsAt: Math.floor(nowMs / 1000) + 350_000,
-        resetText: "Thu 09:00",
-        paceDeltaPct: -14,
-      },
-    ],
+    quotas,
     cost: {
-      sessionUsd: 1.42,
-      todayUsd: 6.51,
+      sessionUsd: 4.49,
+      todayUsd: 12.8,
       estimated: false,
+      todayEstimated: false,
     },
     timing: {
-      turnElapsedSec: 47,
+      turnElapsedSec: 11,
       sessionElapsedSec: 812,
     },
-    animationTick: 0,
   };
 }
 
-function printCard(title: string, config: UserConfig, width: number): void {
-  const ctx = buildSampleContext(config);
+function resolvePreviewWidth(requested?: number): number {
+  if (typeof requested === "number" && Number.isSafeInteger(requested) && requested >= 40 && requested <= 300) {
+    return requested;
+  }
+  const cols = process.stdout.columns;
+  if (typeof cols === "number" && Number.isFinite(cols) && cols >= 40) {
+    return Math.min(140, cols);
+  }
+  return 124;
+}
+
+function resolvePreviewEggLink(
+  baseEgg: EggLinkConfig | null,
+  options: PreviewOptions,
+): EggLinkConfig | null {
+  if (options.noEgg) return null;
+  if (options.eggLabel !== undefined || options.eggHref !== undefined) {
+    const label = options.eggLabel ?? baseEgg?.label ?? DEMO_EGG_LINK.label;
+    const href = options.eggHref ?? baseEgg?.href ?? DEMO_EGG_LINK.href;
+    return normalizeEggLink({ label, href });
+  }
+  return baseEgg ?? DEMO_EGG_LINK;
+}
+
+function printCard(
+  title: string,
+  config: UserConfig,
+  width: number,
+  nowMs: number,
+  paintCardBg: boolean,
+): void {
+  const ctx = buildSampleContext(config, nowMs);
   const tree = renderStatusline(ctx);
   const stats = inspectUiTree(tree);
   const palette = getPalette(config.palette);
-  const bg = palette.surface.startsWith("#") ? palette.surface : null;
+  // Default preview inherits terminal transparency (NO blinding white slab).
+  // Paint surface card only when explicitly requested via `--card` or when previewing a light palette card.
+  const bg = paintCardBg && palette.surface.startsWith("#") ? palette.surface : null;
   const ansi = renderUiTreeToAnsi(tree, width, bg);
 
   console.log(
@@ -162,11 +192,9 @@ function printCard(title: string, config: UserConfig, width: number): void {
 }
 
 export async function runPreview(baseConfig: UserConfig, options: PreviewOptions = {}): Promise<void> {
-  const width = options.width ?? Math.max(84, Math.min(124, process.stdout.columns || 116));
-  const eggLink =
-    options.eggLabel && options.eggHref
-      ? { label: options.eggLabel, href: options.eggHref }
-      : baseConfig.eggLink;
+  const nowMs = Date.now();
+  const width = resolvePreviewWidth(options.width);
+  const eggLink = resolvePreviewEggLink(baseConfig.eggLink, options);
 
   const merged: UserConfig = {
     ...baseConfig,
@@ -175,28 +203,63 @@ export async function runPreview(baseConfig: UserConfig, options: PreviewOptions
     palette: options.palette ?? baseConfig.palette,
     glyphs: options.glyphs ?? baseConfig.glyphs,
     contextWidget: options.contextWidget ?? baseConfig.contextWidget,
+    quotaBar: options.quotaBar ?? baseConfig.quotaBar,
     eggLink,
   };
 
-  console.log(`\n\x1b[1mcodex-cometix v2 preview\x1b[0m  (width=${width})\n`);
+  console.log(`\n\x1b[1mcodex-cometix preview\x1b[0m  (Codex 0.175.0 native UiTree · width=${width})\n`);
+
+  if (options.all) {
+    console.log(
+      `\x1b[1;36m=== Celestial Model Icons & Quota Bar Comparison ===\x1b[0m\n` +
+        `  Sol(太阳): \u{f0599}  Luna(月亮): \u{f0594}  Terra(地球): \u{f01e7}  Astra(星辰): \u{f0674}  Default: ✦  Cash: \u{f0114} $4.49\n`,
+    );
+    printCard("quotaBar=thin · palette=cometix · skin=plain", { ...merged, palette: "cometix", skin: "plain", quotaBar: "thin" }, width, nowMs, Boolean(options.card));
+    printCard("quotaBar=pace · palette=cometix · skin=plain", { ...merged, palette: "cometix", skin: "plain", quotaBar: "pace" }, width, nowMs, Boolean(options.card));
+
+    for (const skin of ALL_SKINS) {
+      console.log(`\x1b[1;35m=== SKIN: ${skin} · Dark Palettes (${DARK_PALETTE_IDS.length}) ===\x1b[0m\n`);
+      for (const palette of DARK_PALETTE_IDS) {
+        printCard(`palette=${palette} · skin=${skin}`, { ...merged, palette, skin }, width, nowMs, Boolean(options.card));
+      }
+      console.log(`\x1b[1;33m=== SKIN: ${skin} · Light Palettes (${LIGHT_PALETTE_IDS.length}) ===\x1b[0m\n`);
+      for (const palette of LIGHT_PALETTE_IDS) {
+        printCard(`palette=${palette} · skin=${skin}`, { ...merged, palette, skin }, width, nowMs, true);
+      }
+    }
+    return;
+  }
 
   if (options.allSkins) {
+    const palette = getPalette(merged.palette);
+    const paintCard = Boolean(options.card || palette.light);
     for (const skin of ALL_SKINS) {
-      printCard(`skin=${skin} · palette=${merged.palette} · preset=${merged.preset}`, { ...merged, skin }, width);
+      printCard(
+        `skin=${skin} · palette=${merged.palette} · quotaBar=${merged.quotaBar}`,
+        { ...merged, skin },
+        width,
+        nowMs,
+        paintCard,
+      );
     }
     return;
   }
 
   if (options.allPalettes) {
-    for (const palette of PALETTE_IDS) {
-      printCard(`palette=${palette} · skin=${merged.skin}`, { ...merged, palette }, width);
+    const list = options.light ? LIGHT_PALETTE_IDS : DARK_PALETTE_IDS;
+    const paintCard = Boolean(options.card || options.light);
+    for (const palette of list) {
+      printCard(`palette=${palette} · skin=${merged.skin}`, { ...merged, palette }, width, nowMs, paintCard);
     }
     return;
   }
 
+  const palette = getPalette(merged.palette);
   printCard(
-    `preset=${merged.preset} · skin=${merged.skin} · palette=${merged.palette} · ctx=${merged.contextWidget}`,
+    `palette=${merged.palette} · skin=${merged.skin} · ctx=${merged.contextWidget} · quotaBar=${merged.quotaBar}`,
     merged,
     width,
+    nowMs,
+    Boolean(options.card || palette.light),
   );
 }

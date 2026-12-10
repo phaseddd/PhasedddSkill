@@ -1,27 +1,32 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isValidLinkHref } from "../protocol/types.js";
-import type { ContextWidget, GlyphMode, PaletteId, PercentMode, PresetId, SkinId, UserConfig } from "../protocol/types.js";
+import { normalizeEggLink } from "../protocol/types.js";
+import type {
+  ContextWidget, GlyphMode, ModelPriceRate, PaletteId, PercentMode, PresetId, QuotaBarStyle, SkinId, UserConfig,
+} from "../protocol/types.js";
 import { isModelPriceRate } from "./models-cache.js";
 
 const PRESETS: readonly PresetId[] = ["default", "minimal"];
 const SKINS: readonly SkinId[] = ["plain", "pill", "powerline", "bracket"];
 const PALETTES: readonly PaletteId[] = [
-  "terminal", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "rose-pine",
-  "gruvbox-dark", "gruvbox-light", "nord", "cometix-dark", "cometix-light",
+  "cometix", "cometix-light", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "tokyo-night-day",
+  "rose-pine", "rose-pine-dawn", "gruvbox-dark", "gruvbox-light", "nord", "nord-light",
+  "dracula", "dracula-light", "mono-dark", "mono-light", "terminal",
 ];
 const GLYPHS: readonly GlyphMode[] = ["nerd", "unicode", "ascii"];
 const PERCENT_MODES: readonly PercentMode[] = ["used", "remaining"];
 const CONTEXT_WIDGETS: readonly ContextWidget[] = ["bar", "gauge", "text"];
+const QUOTA_BARS: readonly QuotaBarStyle[] = ["pace", "thin", "shapes", "blocks", "none"];
 
 export const DEFAULT_CONFIG: UserConfig = Object.freeze({
   preset: "default",
   skin: "plain",
-  palette: "terminal",
+  palette: "cometix",
   glyphs: "nerd",
   percentMode: "used",
-  contextWidget: "bar",
+  contextWidget: "gauge",
+  quotaBar: "thin",
   barWidth: 8,
   quotaBarWidth: 6,
   eggLink: null,
@@ -33,7 +38,6 @@ export const DEFAULT_CONFIG: UserConfig = Object.freeze({
     gitLines: true,
     cache: true,
     quotas: true,
-    paceBar: true,
     cost: true,
     todayCost: true,
     timer: true,
@@ -74,31 +78,27 @@ export function normalizeConfig(raw: unknown): UserConfig {
 
   const overrides = Object.entries(object(config.pricingOverrides) ?? {}).flatMap(([key, value]) => {
     if (!key.trim() || !isModelPriceRate(value)) return [];
-    const { inputPerMillion, cachedInputPerMillion, outputPerMillion } = value;
-    return [[key.trim(), { inputPerMillion, cachedInputPerMillion, outputPerMillion }]] as const;
+    const { inputPerMillion, cachedInputPerMillion, cacheWritePerMillion, outputPerMillion } = value;
+    const rate: ModelPriceRate = cacheWritePerMillion !== undefined
+      ? { inputPerMillion, cachedInputPerMillion, cacheWritePerMillion, outputPerMillion }
+      : { inputPerMillion, cachedInputPerMillion, outputPerMillion };
+    return [[key.trim(), rate]] as const;
   });
-  const egg = object(config.eggLink);
-  const label = typeof egg?.label === "string" ? egg.label.replace(/[\p{Cc}\p{Cs}\s]+/gu, " ").trim() : "";
-  const href = egg?.href;
-  const labelCols = [...label].reduce((sum, ch) => {
-    const cp = ch.codePointAt(0) ?? 0;
-    const wide =
-      (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x20000 && cp <= 0x3fffd);
-    return sum + (wide ? 2 : 1);
-  }, 0);
+  const quotaBarDefault = !Object.hasOwn(config, "quotaBar") && rawModules?.paceBar === false
+    ? "none" : DEFAULT_CONFIG.quotaBar;
+  const palette = config.palette === "cometix-dark" ? "cometix" : config.palette;
 
   return {
     preset: select(config.preset, PRESETS, DEFAULT_CONFIG.preset),
     skin: select(config.skin, SKINS, DEFAULT_CONFIG.skin),
-    palette: select(config.palette, PALETTES, DEFAULT_CONFIG.palette),
+    palette: select(palette, PALETTES, DEFAULT_CONFIG.palette),
     glyphs: select(config.glyphs, GLYPHS, DEFAULT_CONFIG.glyphs),
     percentMode: select(config.percentMode, PERCENT_MODES, DEFAULT_CONFIG.percentMode),
     contextWidget: select(config.contextWidget, CONTEXT_WIDGETS, DEFAULT_CONFIG.contextWidget),
+    quotaBar: select(config.quotaBar, QUOTA_BARS, quotaBarDefault),
     barWidth: width(config.barWidth, DEFAULT_CONFIG.barWidth),
     quotaBarWidth: width(config.quotaBarWidth, DEFAULT_CONFIG.quotaBarWidth),
-    eggLink: label && labelCols >= 1 && labelCols <= 10 && isValidLinkHref(href) ? { label, href } : null,
+    eggLink: normalizeEggLink(config.eggLink),
     modules,
     pricingOverrides: Object.fromEntries(overrides),
   };

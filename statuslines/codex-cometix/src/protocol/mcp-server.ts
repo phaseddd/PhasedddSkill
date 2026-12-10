@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { CODEX_LIMITS, ENTRYPOINTS, inspectUiTree, MCP_VERSIONS } from "./types.js";
+import { CODEX_LIMITS, ENTRYPOINTS, inspectUiTree, MCP_PROTOCOL_VERSION } from "./types.js";
 import type { StatuslineState, UiTree } from "./types.js";
 
 type Render = (state: StatuslineState) => UiTree;
@@ -14,6 +14,7 @@ export interface McpServerOptions {
 
 const STATE_KEY = "com.openai/codex-statusline-state";
 const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
 const MIME_TYPE = "application/json";
 const CAPABILITIES = { tools: {}, resources: {} };
@@ -41,12 +42,7 @@ function uiText(render: Render, state: StatuslineState): string {
     const text = JSON.stringify(render(state));
     // Inspect the serialized tree, including the result of any custom toJSON method.
     if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > CODEX_LIMITS.MAX_JSON_BYTES) return "null";
-    const tree = JSON.parse(text, (_key, value: unknown) => {
-      // Codex's JSON decoder rejects lone surrogate code units.
-      if (typeof value === "string" && /\p{Cs}/u.test(value)) throw new Error("Invalid Unicode in UI tree");
-      return value;
-    }) as UiTree;
-    if (inspectUiTree(tree).valid) return text;
+    if (inspectUiTree(JSON.parse(text)).valid) return text;
   } catch {
     // A failed render can recover on the next poll.
   }
@@ -56,47 +52,38 @@ function uiText(render: Render, state: StatuslineState): string {
 function dispatch(method: string, params: Record<string, unknown>, render: Render, version: string): Reply {
   const meta = record(params._meta);
   const requested = meta?.[VERSION_KEY];
-  if (requested !== undefined && typeof requested !== "string") {
-    return error(-32602, "Invalid protocol version");
+  if (!meta || typeof requested !== "string" || !record(meta[CLIENT_CAPABILITIES_KEY])) {
+    return error(-32602, "Expected protocolVersion and clientCapabilities in params._meta");
   }
-  if (requested !== undefined && requested !== MCP_VERSIONS.MODERN && requested !== MCP_VERSIONS.LEGACY) {
-    return error(-32022, "Unsupported protocol version", { requested, supported: MCP_VERSIONS.SUPPORTED });
+  if (requested !== MCP_PROTOCOL_VERSION) {
+    return error(-32022, "Unsupported protocol version", { requested, supported: [MCP_PROTOCOL_VERSION] });
   }
-  const modern = requested === MCP_VERSIONS.MODERN;
   const serverInfo = { name: ENTRYPOINTS.SERVER_NAME, version };
-  const modernFields = { resultType: "complete", _meta: { [SERVER_INFO_KEY]: serverInfo } };
-  const cacheHints = { ttlMs: 0, cacheScope: "private" };
-  const result = (body: object, cacheable = true): Reply => modern
-    ? { result: { ...body, ...modernFields, ...(cacheable ? cacheHints : {}) } }
-    : { result: body };
+  const complete = { resultType: "complete", _meta: { [SERVER_INFO_KEY]: serverInfo } };
+  const cacheable = (body: object): Reply => ({
+    result: { ...complete, ttlMs: 0, cacheScope: "private", ...body },
+  });
 
   switch (method) {
     case "server/discover":
-      return { result: {
-        supportedVersions: MCP_VERSIONS.SUPPORTED,
+      return cacheable({
+        supportedVersions: [MCP_PROTOCOL_VERSION],
         capabilities: CAPABILITIES,
-        ...modernFields,
-        ...cacheHints,
-      } };
-    case "initialize":
-      if (modern) return error(-32601, "Method not found");
-      return { result: { protocolVersion: MCP_VERSIONS.LEGACY, capabilities: CAPABILITIES, serverInfo } };
-    case "ping":
-      return modern ? error(-32601, "Method not found") : { result: {} };
+      });
     case "tools/list":
-      return result({ tools: [TOOL] });
+      return cacheable({ tools: [TOOL] });
     case "tools/call":
       if (params.name !== TOOL.name) return error(-32602, "Unknown tool name");
-      return result({ content: [{ type: "text", text: `The statusline resource is ${RESOURCE.uri}.` }] }, false);
+      return { result: { ...complete, content: [{ type: "text", text: `The statusline resource is ${RESOURCE.uri}.` }] } };
     case "resources/list":
-      return result({ resources: [RESOURCE] });
+      return cacheable({ resources: [RESOURCE] });
     case "resources/templates/list":
-      return result({ resourceTemplates: [] });
+      return cacheable({ resourceTemplates: [] });
     case "resources/read": {
       if (typeof params.uri !== "string") return error(-32602, "Expected a resource URI");
-      if (params.uri !== RESOURCE.uri) return error(modern ? -32602 : -32002, "Resource not found", { uri: params.uri });
-      const text = uiText(render, record(meta?.[STATE_KEY]) ?? {});
-      return result({ contents: [{ uri: RESOURCE.uri, mimeType: MIME_TYPE, text }] });
+      if (params.uri !== RESOURCE.uri) return error(-32602, "Resource not found", { uri: params.uri });
+      const text = uiText(render, record(meta[STATE_KEY]) ?? {});
+      return cacheable({ contents: [{ uri: RESOURCE.uri, mimeType: MIME_TYPE, text }] });
     }
     default:
       return error(-32601, "Method not found");

@@ -40,7 +40,12 @@ function isNonNegNum(v: unknown): v is number {
 export function isModelPriceRate(value: unknown): value is ModelPriceRate {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const rate = value as Partial<ModelPriceRate>;
-  return isNonNegNum(rate.inputPerMillion) && isNonNegNum(rate.cachedInputPerMillion) && isNonNegNum(rate.outputPerMillion);
+  return (
+    isNonNegNum(rate.inputPerMillion) &&
+    isNonNegNum(rate.cachedInputPerMillion) &&
+    isNonNegNum(rate.outputPerMillion) &&
+    (rate.cacheWritePerMillion === undefined || isNonNegNum(rate.cacheWritePerMillion))
+  );
 }
 
 export function estimateTokenCostUsd(
@@ -49,11 +54,19 @@ export function estimateTokenCostUsd(
 ): number | null {
   if (!usage || !isModelPriceRate(rate)) return null;
   const tokens = (value: unknown) => isNonNegNum(value) ? value : 0;
-  const input = (tokens(usage.other_input_tokens) + tokens(usage.cache_write_input_tokens)) / 1e6;
+  const otherInput = tokens(usage.other_input_tokens) / 1e6;
+  const cacheWrite = tokens(usage.cache_write_input_tokens) / 1e6;
   const cached = tokens(usage.cache_read_input_tokens) / 1e6;
   const output = tokens(usage.output_tokens) / 1e6;
-  if (input === 0 && cached === 0 && output === 0) return null;
-  const usd = input * rate.inputPerMillion + cached * rate.cachedInputPerMillion + output * rate.outputPerMillion;
+  if (otherInput === 0 && cacheWrite === 0 && cached === 0 && output === 0) return null;
+  const cacheWriteRate = isNonNegNum(rate.cacheWritePerMillion)
+    ? rate.cacheWritePerMillion
+    : rate.inputPerMillion;
+  const usd =
+    otherInput * rate.inputPerMillion +
+    cacheWrite * cacheWriteRate +
+    cached * rate.cachedInputPerMillion +
+    output * rate.outputPerMillion;
   return Number.isFinite(usd) ? usd : null;
 }
 
@@ -62,22 +75,31 @@ function extractPriceRate(raw: unknown): ModelPriceRate | undefined {
   const obj = raw as Record<string, unknown>;
 
   if (isModelPriceRate(obj)) {
-    return {
+    const out: ModelPriceRate = {
       inputPerMillion: obj.inputPerMillion,
       cachedInputPerMillion: obj.cachedInputPerMillion,
       outputPerMillion: obj.outputPerMillion,
     };
+    if (isNonNegNum(obj.cacheWritePerMillion)) {
+      out.cacheWritePerMillion = obj.cacheWritePerMillion;
+    }
+    return out;
   }
 
   const input = obj.input_per_million ?? obj.input_cost_per_million ?? obj.in;
   const cached = obj.cached_input_per_million ?? obj.cache_read_per_million ?? obj.cache ?? input;
+  const cacheWrite = obj.cache_write_per_million ?? obj.cache_write_input_per_million ?? obj.cw;
   const output = obj.output_per_million ?? obj.output_cost_per_million ?? obj.out;
   if (isNonNegNum(input) && isNonNegNum(cached) && isNonNegNum(output)) {
-    return {
+    const out: ModelPriceRate = {
       inputPerMillion: input,
       cachedInputPerMillion: cached,
       outputPerMillion: output,
     };
+    if (isNonNegNum(cacheWrite)) {
+      out.cacheWritePerMillion = cacheWrite;
+    }
+    return out;
   }
 
   return undefined;
@@ -125,24 +147,44 @@ export function getExternalPricesPath(): string {
   return process.env.CODEX_COMETIX_PRICES || join(codexHomeDir(), "cometix-prices.json");
 }
 
+function isModelKeyBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === "-" || ch === ".";
+}
+
+function modelKeyIndex(value: string, key: string): number {
+  if (!key) return -1;
+  for (let index = value.indexOf(key); index !== -1; index = value.indexOf(key, index + 1)) {
+    if (isModelKeyBoundary(value[index - 1]) && isModelKeyBoundary(value[index + key.length])) return index;
+  }
+  return -1;
+}
+
 function matchPrice(
-  modelId: string | undefined,
-  displayName: string | undefined,
-  prices: Record<string, ModelPriceRate>,
+  id: string,
+  name: string,
+  prices: Iterable<readonly [string, ModelPriceRate]>,
 ): ModelPriceRate | null {
-  const id = typeof modelId === "string" ? normalizeModelKey(modelId) : "";
-  const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
   let best: ModelPriceRate | null = null;
   let bestLength = 0;
   let bestRank = 0;
-  for (const [key, rate] of Object.entries(prices)) {
-    const rank = id === key ? 4 : id.startsWith(key) ? 3 : id.includes(key) ? 2 : name.includes(key) ? 1 : 0;
+  for (const [key, rate] of prices) {
+    const index = modelKeyIndex(id, key);
+    const rank = id === key ? 4 : index === 0 ? 3 : index > 0 ? 2 : modelKeyIndex(name, key) >= 0 ? 1 : 0;
     if (rank === 0 || key.length < bestLength || (key.length === bestLength && rank <= bestRank)) continue;
     best = rate;
     bestLength = key.length;
     bestRank = rank;
   }
   return best;
+}
+
+function normalizedOverrides(overrides?: Record<string, ModelPriceRate>): Map<string, ModelPriceRate> {
+  const prices = new Map<string, ModelPriceRate>();
+  for (const [rawKey, rate] of Object.entries(overrides ?? {})) {
+    const key = normalizeModelKey(rawKey);
+    if (key && isModelPriceRate(rate)) prices.set(key, rate);
+  }
+  return prices;
 }
 
 export class LocalModelsRegistry {
@@ -269,8 +311,13 @@ export class LocalModelsRegistry {
     if (!modelId && !displayName) return { model: null, price: null };
     this.refreshModelsCache();
     const model = this.findModelMetadata(modelId, displayName);
-    const price = pricing
-      ? matchPrice(modelId, displayName, this.mergedPricingOverrides(pricing.overrides, pricing.nowMs)) : null;
+    if (!pricing) return { model, price: null };
+
+    const id = typeof modelId === "string" ? normalizeModelKey(modelId) : "";
+    const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
+    const price = matchPrice(id, name, normalizedOverrides(pricing.overrides))
+      ?? matchPrice(id, name, this.externalPrices(pricing.nowMs))
+      ?? matchPrice(id, name, this.modelPrices());
     return { model, price };
   }
 
@@ -288,35 +335,23 @@ export class LocalModelsRegistry {
     nowMs = Date.now(),
   ): Record<string, ModelPriceRate> {
     this.refreshModelsCache();
-    return this.mergedPricingOverrides(userOverrides, nowMs);
+    return Object.fromEntries([
+      ...this.modelPrices(), ...this.externalPrices(nowMs), ...normalizedOverrides(userOverrides),
+    ]);
   }
 
-  private mergedPricingOverrides(
-    userOverrides: Record<string, ModelPriceRate> | undefined,
-    nowMs: number,
-  ): Record<string, ModelPriceRate> {
-    this.refreshExternalPrices();
-    const merged: Record<string, ModelPriceRate> = {};
-
-    // 1. Lowest dynamic priority: pricing fields in models_cache.json (if ever supplied)
+  private *modelPrices(): IterableIterator<readonly [string, ModelPriceRate]> {
     for (const [key, meta] of this.cachedModels.entries()) {
-      if (meta.pricing) merged[key] = meta.pricing;
+      if (meta.pricing) yield [key, meta.pricing];
     }
+  }
 
-    // 2. External cometix-prices.json (evaluate date tiers dynamically at query time)
+  private *externalPrices(nowMs: number): IterableIterator<readonly [string, ModelPriceRate]> {
+    this.refreshExternalPrices();
     const todayKey = pricingDateKey(nowMs);
     for (const [key, tiers] of this.externalPriceTiers.entries()) {
       const active = tiers.find((t) => t.untilDate === null || todayKey < t.untilDate);
-      if (active) merged[key] = active.rate;
+      if (key && active) yield [key, active.rate];
     }
-
-    // 3. Highest priority: explicit user pricingOverrides (normalized so case variants overwrite!)
-    if (userOverrides) {
-      for (const [rawKey, rate] of Object.entries(userOverrides)) {
-        const norm = normalizeModelKey(rawKey);
-        if (norm && isModelPriceRate(rate)) merged[norm] = rate;
-      }
-    }
-    return merged;
   }
 }

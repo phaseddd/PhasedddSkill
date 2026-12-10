@@ -1,187 +1,92 @@
-# codex-cometix v2 Specification
+# codex-cometix Specification (Codex CLI v0.174.0+ / v0.175.0)
 
-> Single Source of Truth for the v2 refactor of `statuslines/codex-cometix`.
+> Single Source of Truth for `statuslines/codex-cometix`.
 > Grounded in:
-> - `Haleclipse/CCometixLine` (`master @ 1749ff85`) terminal architecture (`Category / Role / Severity → Palette → Skin`)
-> - `ncdeng/agy-zh-pack` (`main @ 310f73c5`) two-line readability & light-mode palettes
-> - `openai/codex` (`rust-v0.173.0 @ fcff6f6`) `UiTree` layout engine (`RowProps.justify`) & `rmcp-client` MCP `2026-07-28` / `2025-06-18` contract
+> - `ncdeng/agy-zh-pack` (`main @ 43594d2d`) two-line visual rhythm, icons, 70%/90% severity thresholds, and 8 Dark/Light palettes
+> - `Haleclipse/CCometixLine` (`master @ 1749ff85`) terminal architecture (`Metric → Piece(Role) → Painter(Palette + Skin) → UiTree`), Nerd Font v3 icons, and dual-line `Pace` quota bar
+> - `openai/codex` (`rust-v0.175.0 @ e238de1b`) native `UiTree` (`col`, `row`, `box`, `spacer`, `icon`, `badge`, `list`, `list-item`, `code`, `TextProps.preserveWhitespace`, `TextProps.maxLines`) & **pure MCP `2026-07-28`** stdio protocol
 
 ---
 
-## 1. Non-Goals (Permanently Removed)
+## 1. Non-Goals & Hard Constraints
 
-1. **No DS Fat Fish ASCII animation**: delete `whale.ts`, `statusline-whale` entrypoint, whale palettes, animation frames, and `--whale` CLI paths. (Replaced by an optional 2–5 CJK char `eggLink` hyperlink slot.)
-2. **No hardcoded model pricing table**: delete `BUILTIN_PRICING` (`pricing.ts`). Cost comes from Codex native `usage.cost.total_cost_usd`, with optional user-supplied `$CODEX_HOME/cometix-prices.json` or `config.pricingOverrides` fallback.
-3. **No stacked redundant graphs**: never render ring + bar + sparkline together on the same context metric. Context uses a single mutually exclusive form (`bar` | `gauge` | `text`).
-4. **No subagent rows, SVG assumptions, or fake `t/s` estimates**: Codex `StatuslineState` exposes only the active `thread` with cumulative `output_tokens` jumping discontinuously per completed API call (verified across `StatuslineState`, `rollout-*.jsonl`, and `logs_2.sqlite` — Codex does not record `first_token` / `viewableAt` timestamps anywhere locally). Rather than displaying an algorithmic/EWMA or TTFT-polluted fake speed, `t/s` is removed until Codex natively exposes generation timing.
-
----
-
-## 2. Codex `0.173.0` UiTree & Protocol Hard Contracts
-
-### 2.1 UiTree Constraints
-- Limits: JSON ≤ 64 KiB, non-null nodes ≤ 256, depth ≤ 16 (root at 0), UTF-8 leaf text ≤ 16 KiB.
-- Single MCP statusline entrypoint: server `codex-cometix`, tool `statusline`, title `"Cometix · Statusline"`, URI `ui://codex-cometix/statusline`.
-- `RowProps`: `{ gap: number; background?: Color | null; wrap?: "nowrap" | "wrap"; justify?: "start" | "center" | "end" | "between" }`.
-- **Two-Line Independent Flush-Right Pattern (verified against `rust-v0.173.0`)**:
-  - Only the **root `row`** receives full footer width `W`; nested `row`s receive at most their preferred content width (`vstack([row(between), row(between)])` does **not** flush-right!).
-  - Use one root `row({ gap: 1, wrap: "wrap", justify: "between" })` containing `[line1Left, line1Right, LINE_BREAK, line2Left, line2Right]` (omitting missing right groups).
-  - `LINE_BREAK` is a zero-height forced group divider:
-    ```json
-    {
-      "type": "row",
-      "props": { "gap": 65536, "justify": "start" },
-      "children": [
-        { "type": "text", "children": [] },
-        { "type": "text", "children": [] }
-      ]
-    }
-    ```
-  - This guarantees Line 1 and Line 2 independently distribute spare width across their own left/right groups even when right-hand widths differ.
-- **Dual-Line Pace Bar (`▀`)**:
-  - Render contiguous identical `(used, elapsed)` cells as run-length merged chunks:
-    `{ type: "row", props: { gap: 0, background: bottomColor }, children: [{ type: "text", props: { color: topColor }, children: ["▀▀▀"] }] }`.
-  - Any bar width (6–12 cells) produces at most **3 runs ≈ 8–9 nodes**.
-- **`LinkHref` Validation (strict)**:
-  - UTF-8 length ≤ 8192 bytes, contains zero control characters (`[\u0000-\u001F\u007F-\u009F]`), parses with `new URL(href)`, `protocol` is `http:` or `https:`, and `hostname` is non-empty.
-  - Invalid `eggLink.href` MUST be ignored silently (never emit an invalid `link`, which would fail the entire UiTree decode in Codex).
-
-### 2.2 MCP `2026-07-28` + Legacy `2025-06-18` Dual-Compatibility
-- **Per-request protocol detection**: inspect `params._meta?.["io.modelcontextprotocol/protocolVersion"]` (never rely solely on `_meta` presence, since legacy `resources/read` also carries `_meta["com.openai/codex-statusline-state"]`).
-- **Modern (`2026-07-28`) lifecycle**:
-  - `server/discover`:
-    - If client requests an unsupported version, return JSON-RPC error `-32022` with `data: { requested, supported: ["2026-07-28", "2025-06-18"] }`.
-    - Otherwise return:
-      ```json
-      {
-        "resultType": "complete",
-        "supportedVersions": ["2026-07-28", "2025-06-18"],
-        "capabilities": { "tools": {}, "resources": {} },
-        "_meta": { "io.modelcontextprotocol/serverInfo": { "name": "codex-cometix", "version": "2.0.0" } },
-        "ttlMs": 0,
-        "cacheScope": "private"
-      }
-      ```
-  - `tools/list`, `resources/list`, `resources/templates/list`, `resources/read`: wrap with `resultType: "complete"`, `ttlMs: 0`, `cacheScope: "private"`, and `_meta["io.modelcontextprotocol/serverInfo"]`.
-  - `tools/call`: wrap with `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]` (no `ttlMs`/`cacheScope`).
-  - Unknown resource URI in modern mode: error code `-32602`.
-  - `notifications/cancelled`: accepted as notification (no response).
-- **Legacy (`2025-06-18`) lifecycle**:
-  - `initialize` → `{ protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name, version } }`.
-  - `notifications/initialized` → notification (no response).
-  - `ping` → `{}`.
-  - `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read` → standard 2025-06-18 payloads (no `resultType`/`ttlMs`/`cacheScope`).
-  - Unknown resource URI in legacy mode: error code `-32002`.
-- **Installer (`cli/installer.ts`)**:
-  - Register `command` + `args` under `[mcp_servers.codex-cometix]` and set `[tui] status_line_provider = { server = "codex-cometix", tool = "statusline" }` + `[features] tui_extensions_statusline = true`.
-  - Do **not** force `CODEX_MCP_PROTOCOL_VERSION` in `env` by default (Codex `0.173.0` enables `mcp_connection_sharing` by default and auto-probes `server/discover`, falling back seamlessly).
+1. **Single unified entrypoint**: server `codex-cometix`, tool `statusline`, title `"Cometix · Statusline"`, URI `ui://codex-cometix/statusline`, single bundle `dist/index.mjs`. No dual entrypoints, no Fat Fish ASCII animation (`whale.ts`), no hardcoded model price table (`pricing.ts`), no fake `t/s` speed estimates, no subagent rows.
+2. **Pure MCP `2026-07-28` only**: zero `2025-06-18` compatibility, zero `initialize`/`ping`/`-32002` legacy branches.
+3. **Native Codex `0.174.0+` `UiTree` layout only**: root `col({ gap: 0 })` + child `row`s + `spacer` + `preserveWhitespace: true` + `badge`/`icon`. Zero `gap: 65536` newline hacks, zero `\u00A0` NBSP hacks.
+4. **Reserved `eggLink` hyperlink slot**: 2–5 CJK chars (2–10 display columns) + strict absolute `http(s)://` URL at the trailing right edge of Line 1 via native `{ type: "spacer" }`. Omitted (0 nodes) when unset or invalid; demonstrated out-of-the-box in the single `preview` command.
 
 ---
 
-## 3. Shared-Process & Collector Requirements (`#62552` Audit Fixes)
+## 2. Protocol & Installer Contract (Pure MCP `2026-07-28`)
 
-1. **Consistent `CODEX_HOME` resolution**: `schema.ts`, `ledger.ts`, `models-cache.ts`, and `installer.ts` all resolve via `process.env.CODEX_HOME || join(homedir(), ".codex")` (preserving explicit env overrides `CODEX_COMETIX_CONFIG`, `CODEX_COMETIX_LEDGER`, `CODEX_COMETIX_PRICES`).
-2. **Decoupled `cost` vs `todayCost`**:
-   - A new tab with `sessionUsd === null` MUST still read and display `todayUsd` from the ledger when `modules.todayCost` is enabled and `todayUsd > 0`.
-   - `modules.cost = false` MUST NOT suppress `modules.todayCost = true`.
-3. **Native vs Estimated Ledger Isolation**:
-   - Store per-thread daily checkpoints with source awareness (`native` vs `estimated`) so a native `total_cost_usd` always supersedes an earlier higher estimate for the same thread instead of getting stuck at a bogus high watermark.
-   - Maintain per-day historical baseline compaction so ledger size stays bounded without losing cross-day deltas for active threads.
-4. **Bounded Memory & Concurrency**:
-   - `SessionTracker.threads`: evict entries idle > 2 hours or LRU cap (e.g., 128 threads).
-   - `GitCollector.entries`: normalize cache key with `path.resolve(cwd)`, evict idle entries (cap 64), and limit global concurrent `git` refreshes (max 3 in-flight) so shared MCP connections cannot stall the 1s poll budget.
-5. **Atomic Config Reload**:
-   - `ConfigLoader` MUST commit `fileVersion` ONLY after `readFileSync` + `JSON.parse` succeed (matching `models-cache.ts`), preventing a transient read error from sticking all tabs on `DEFAULT_CONFIG`.
-   - Deduplicate `models_cache.json` `statSync` to at most once per render frame.
-6. **Honest Turn / Session Timer (No Fake `t/s`)**:
-   - Track exact turn elapsed seconds (while `working`/`thinking`) and session elapsed seconds per `thread.id`. Do not fabricate `outputTps` from discontinuous 1s polls.
+### 2.1 `src/protocol/mcp-server.ts`
+- Every JSON-RPC request (`id` present) MUST carry `params._meta`:
+  - `io.modelcontextprotocol/protocolVersion` (string) AND `io.modelcontextprotocol/clientCapabilities` (plain object; `clientInfo` optional).
+  - Missing `_meta` or missing/malformed required keys → `-32602` (`Invalid parameters`).
+  - Unsupported version (anything other than `"2026-07-28"`, including `"2025-06-18"`) → `-32022` (`Unsupported protocol version`, `data: { requested, supported: ["2026-07-28"] }`).
+- Supported methods:
+  - `server/discover` → `{ resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, resources: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "codex-cometix", version } }, ttlMs: 0, cacheScope: "private" }`
+  - `tools/list`, `resources/list`, `resources/templates/list`, `resources/read` → same modern envelope with `resultType: "complete"`, `ttlMs: 0`, `cacheScope: "private"`, `_meta["io.modelcontextprotocol/serverInfo"]`.
+  - `tools/call` → `resultType: "complete"`, `_meta["io.modelcontextprotocol/serverInfo"]` (NO `ttlMs`/`cacheScope`).
+  - Unknown resource URI → `-32602`.
+  - Any unsupported method (including legacy `initialize`, `ping`) → `-32601`.
+  - Notifications (no `id`, e.g., `notifications/cancelled`) → no response.
 
----
-
-## 4. Visual Architecture & Metrics (Aligned to `CCometixLine`)
-
-### 4.1 Three-Layer Rendering Pipeline
-`RenderContext → Metric Pieces (Category, Severity, Piece[]) → Painter(Palette, Skin, GlyphTier) → UiTree`
-
-- **Categories**: `identity`, `workspace`, `vcs`, `context`, `quota`, `cost`, `cache`, `timing`, `system`, `custom`.
-- **Roles**: `Icon`, `Text`, `Strong`, `Muted`, `Sep`, `Fill(Severity)`, `Empty`, `Good`, `Bad`, `Pace(used, elapsed)`.
-- **Severity thresholds (CCometixLine)**: `< 50%` Normal, `≥ 50%` Warn, `≥ 80%` Crit.
-- **Palettes**:
-  - `terminal` (default CCometixLine ANSI/semantic), `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `rose-pine`, `gruvbox-dark`, `gruvbox-light`, `nord`, `cometix-dark`, `cometix-light`.
-  - Exact hex/ANSI tables from `CCometixLine @ 1749ff85` and `agy-zh-pack @ 310f73c5` (light editions).
-- **Skins**:
-  - `plain` (default): `│` separator (`|` in ASCII), no pill/box backgrounds, clean foreground coloring.
-  - `pill`: `\uE0B6` / `\uE0B4` caps (auto-degrades to `bracket` `[...]` when `glyphs === "ascii"`), segment bg + contrast-safe fg, `inset` track `mix(segBg, segFg, 0.22)` for solid bars.
-  - `powerline`: adjacent colored segments with flat or `\uE0B0`/`\uE0B2` edges (auto-degrades to `bracket` in ASCII), `inset` track.
-  - `bracket`: `[item] [item]` fallback.
-
-### 4.2 Metrics & Default Layouts
-
-#### Default 2-Line Preset (`preset: "default"`)
-- **Line 1 Left**:
-  - `model`: `display_name` + `· effort` (+ fast tier if non-default)
-  - `run-state`: compact glyph/label (`● ready`, `✧ working/thinking`, `◌ waiting`, `… starting`)
-  - `permissions` (safety badge, auto-hidden when safe): shown ONLY when `approval.policy === "never"` or `permissions.type === "disabled"` or `permissions.file_system?.type === "unrestricted"` (e.g., `⚡AUTO` / `⚠UNSAFE` in `Warn`/`Crit`)
-  - `dir`: basename of `workspace.cwd`
-  - `git`: `{branch}` + dirty marker (`*` / `●`, omitted when clean) + worktree badge (`⑂`/`wt`, shown ONLY when `git.worktree === true`) + `↑ahead ↓behind` (non-zero only) + `+added/-deleted` (`Good`/`Bad`, non-zero only)
-- **Line 1 Right (flush-right)**:
-  - `cost` / `todayCost`: `[~]$session` + `· $today day` (each independently toggleable; if only `todayCost` exists, render `$today day`)
-  - `timing`: turn duration when active or session duration when idle
-  - `eggLink` (rightmost slot, optional): `{ type: "link", props: { href }, children: [text] }`, 2–5 CJK chars, colored `muted`/`accent` (never severity-colored), omitted (0 nodes) when unset or invalid URL
-- **Line 2 Left**:
-  - `context`: mutually exclusive form controlled by `config.contextWidget` (`"bar"` default 8-cell, `"gauge"` Nerd 8-slice `\u{f0a9e}..\u{f0aa5}` / Unicode `○◔◑◕●`, or `"text"`) + `{pct}%` + `· {usedTokens}`
-  - `cache`: `{hitPct}% hit` (shown when `totalInputTokens > 0`)
-- **Line 2 Right (flush-right)**:
-  - `quotas` (`5h`, `7d`): `{label}` + dual-line `Pace ▀` bar (default 6 cells, run-length merged, `CCometixLine` 4-state fg/bg colors) + `{pct}%` + `{resetText}` + pace delta (`⇡N%` `Bad/crit` when `points > 0`, `⇣N%` `Good/ok` when `< 0`, `±0%` `Muted` when `== 0`; ASCII `+N%`/`-N%`/`0%`)
-
-#### 1-Line Minimal Preset (`preset: "minimal"`)
-- **Line 1 Left**: `model` + `dir` + `git` (compact `{branch}[*] [wt]`) + `context` (text/gauge `{pct}%`)
-- **Line 1 Right (flush-right)**: primary quota (`5h` compact `%` + pace arrow) + `cost` + `eggLink` (if configured)
-
-### 4.3 Graceful Degradation
-If `inspectUiTree(tree)` exceeds limits (256 nodes / 16 depth / 16 KiB text / 64 KiB JSON):
-1. Retry with `Compact` density (plain skin, shorter bars, drop secondary details).
-2. Retry with `Minimal` single-line text summary (`Model · ctx N% · state`).
-3. Final fallback: `"Codex"`.
+### 2.2 `src/cli/installer.ts`
+Codex `rust-v0.175.0` requires BOTH feature flag AND stdio server opt-in env for `2026-07-28` even when connection sharing is disabled:
+- `[features]`: `mcp_2026_07_28 = true` AND `tui_extensions_statusline = true`
+- `[tui]`: `status_line_provider = { server = "codex-cometix", tool = "statusline" }`
+- `[mcp_servers.codex-cometix]`: `command`, `args` (strip HTTP/OAuth-only keys: `url`, `bearer_token_env_var`, `http_headers`, `env_http_headers`, `oauth`, `oauth_resource`, `enabled`)
+- `[mcp_servers.codex-cometix.env]`: `CODEX_MCP_PROTOCOL_VERSION = "2026-07-28"` (overwrite stale values while preserving unrelated env keys).
 
 ---
 
-## 5. Configuration Schema (`$CODEX_HOME/cometix-statusline.json`)
+## 3. Collectors, Ledger & Pricing Reliability
 
-```ts
-interface UserConfig {
-  preset: "default" | "minimal";
-  skin: "plain" | "pill" | "powerline" | "bracket";
-  palette:
-    | "terminal"
-    | "catppuccin-mocha"
-    | "catppuccin-latte"
-    | "tokyo-night"
-    | "rose-pine"
-    | "gruvbox-dark"
-    | "gruvbox-light"
-    | "nord"
-    | "cometix-dark"
-    | "cometix-light";
-  glyphs: "nerd" | "unicode" | "ascii";
-  percentMode: "used" | "remaining";
-  contextWidget: "bar" | "gauge" | "text";
-  barWidth: number;       // default 8
-  quotaBarWidth: number;  // default 6
-  eggLink?: { label: string; href: string } | null;
-  modules: {
-    runState: boolean;
-    permissions: boolean;
-    dir: boolean;
-    git: boolean;
-    gitLines: boolean;
-    cache: boolean;
-    quotas: boolean;
-    paceBar: boolean;
-    cost: boolean;
-    todayCost: boolean;
-    timer: boolean;
-  };
-  pricingOverrides: Record<string, ModelPriceRate>;
-}
-```
+1. **Ledger (`src/collectors/ledger.ts`)**:
+   - Default file: `$CODEX_HOME/cometix-ledger-v2.json` (isolates from any running v1 process writing `cometix-ledger.json`, with one-way read-only import of legacy `cometix-ledger.json` when v2 file does not yet exist).
+   - Owner-verified atomic lock (`mkdir` lock dir + unique owner token file; stale-lock recovery verifies owner/mtime atomically before reclaim so concurrent processes cannot delete another live writer's lock).
+   - `CCometixLine`-style `banked` protection: detects same-day cumulative cost drops (`incoming + 1e-6 < previous`, e.g., `/clear` or session counter reset `0 → 4 → 0 → 1.5 = 5.5`) and banks prior spend with monotonic reset counters so concurrent stale disk merges never double-bank while cross-day baselines advance cleanly.
+   - Tracks `todayEstimated` alongside `todayUsd`.
+2. **Git (`src/collectors/git.ts`)**:
+   - Strip inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_SUPER_PREFIX` from child env so linked worktrees never resolve another checkout.
+   - Reset `added`/`deleted` to `0` on branch switch when diff fails; compute TTL from refresh completion time.
+3. **Pricing (`src/config/models-cache.ts`)**:
+   - Boundary-safe key matching (prefix match requires `-`, `.`, or end of string so `gpt-5` never matches `gpt-50`).
+   - Strict tier priority: `user pricingOverrides` > `cometix-prices.json` > `models_cache.json` (longer external key never overrides user key).
+   - Supports optional independent cache-write price `cacheWritePerMillion` (aliases `cache_write_per_million`, `cw` from `agy-zh-pack`), defaulting to `inputPerMillion` when omitted.
+4. **Session Tracker (`src/collectors/session-tracker.ts`)**:
+   - Preserve unclamped upstream `used_percent` (`> 100` allowed) for display & pace math; compute `remainingPct = Math.max(0, 100 - usedPct)`.
+   - Mark `expired = true` when `resetsAt * 1000 <= nowMs` (suppressing stale reset text and pace delta). Preserve `elapsedPct: null` without fabricating `0`.
+
+---
+
+## 4. Visual Architecture (Aligned to `agy-zh-pack` + `CCometixLine`)
+
+### 4.1 Palettes, APCA Normalization & Severity
+- **Default palette**: `"cometix"` (aligned to `agy-zh-pack` dark default).
+- **17 Palettes**: 8 `agy-zh-pack` themes in Dark & Light (`cometix` / `cometix-light`, `catppuccin-mocha` / `catppuccin-latte`, `tokyo-night` / `tokyo-night-day`, `rose-pine` / `rose-pine-dawn`, `gruvbox-dark` / `gruvbox-light`, `nord` / `nord-light`, `dracula` / `dracula-light`, `mono-dark` / `mono-light`) + `terminal` (ANSI semantic). Legacy `"cometix-dark"` normalizes to `"cometix"`.
+- **Dark-shader perceptual normalization (`palettes.ts` + `painter.ts`)**:
+  - Dark hex palettes preserve each theme's original identity while meeting APCA `|Lc| >= 54` on emerald shader hotspots (`#193d2d`), `<= 92` on pure dark (`#0b0e14`), and `>= 55` for Powerline `onFill`.
+  - `calibrateContrast()` keeps strict visual hierarchy (`primary > muted > dot > track/divider`) across transparent dark terminals, `pill`, and `powerline`.
+  - `powerline` automatically separates adjacent blocks with `ΔE_OK < 0.068` via subtle tone stepping (falling back to thin `` / `` chevron on identical ANSI named colors in `terminal`).
+- **Severity thresholds**: `< 70%` Normal (retains segment's own palette color), `70%–89%` Warn, `≥ 90%` Crit.
+- **Pace delta**: omitted when `0`; `< 0` renders `↓N%` in `Good`; `> 0` renders `↑N%` in `Warn` (native font glyphs, zero missing tofu boxes).
+- **Skins**: `plain` (default), `pill`, `powerline`, `bracket`. Filled skins (`pill`/`powerline`) degrade to `bracket` whenever `glyphs !== "nerd"`.
+
+### 4.2 Default 2-Line Balanced Layout — Plan A (`col({ gap: 0 })`)
+- **Line 1 (Developer Workspace & Live Context)**: Left-to-right tight flow + optional right edge via native `{ type: "spacer" }`:
+  - Left: `󰖙 Model · effort` (celestial icon for `Sol`/`Luna`/`Terra`/`Astra`, fallback `✦`) │ `󰉋 dir` (auto-deduplicated when normalized dir matches linked worktree branch!) │ `󰊢 branch* ↑2 +148/-39` │ `󰪢 61% · 311k` (default `contextWidget: "gauge"`, no `"ctx "` prefix) │ ` 98% hit` │ `● working`
+  - Right (only when present, pushed by `spacer`): native `badge` (`AUTO` / `UNSAFE`, hidden when safe) + `eggLink` (clickable `{ type: "link" }`)
+- **Line 2 (Spend, Timing & Quota Meters)**: Left-to-right tight flow:
+  - `󰄔 $4.49` │ ` $12.80 today` │ ` 11s` │ `󰥔 5h [bar] 38% · 14:30 · ↑3%` │ ` 7d [bar] 41% · Thu 09:00 · ↓3%`
+- **Quota bar styles (`quotaBar`)**:
+  - `"thin"` (default): `━` filled / `─` empty in crisp visible subtle track (1:1 match to `agy-zh-pack` thin horizontal bar, zero fat block squares!)
+  - `"pace"`: sleek dual-line bar (`▀` fg+bg when both, `▀` fg-only when used only, `▄` fg-only when elapsed only, visible `─` rail when empty — run-length merged ≤ 3 runs)
+  - `"shapes"` (`▰▱`), `"blocks"` (`█░`), `"none"`
+- **Version Gate**: if `app.cli_version` is known `< 0.174.0` (or missing/unknown), fall back cleanly to literal string summary (per Codex `SKILL.md`).
+
+### 4.3 Preview & ANSI Engine (`src/cli/ansi.ts` & `src/cli/preview.ts`)
+- Simulates all Codex `0.175.0` elements (`col`, `row`, `box`, `spacer`, `icon`, `badge`, `list`, `list-item`, `code`, `preserveWhitespace`, `maxLines`), grapheme widths, and real clickable **OSC 8** hyperlinks.
+- Transparent terminal canvas by default (zero forced white `#eff1f5` slab!). Optional `--card` for simulated theme background card; `--all-palettes` shows Dark themes by default (use `--light` for Light themes on cards).
+- Single unified `node dist/index.mjs preview` command includes a built-in demo `eggLink` (`摸大肥鱼`) by default (`--no-egg` to hide); `node dist/index.mjs preview --all` showcases celestial icons, `thin`/`pace` comparison, and all 4 skins × 17 palettes.

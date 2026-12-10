@@ -1,24 +1,27 @@
-# codex-cometix (v2)
+# codex-cometix
 
-CCometixLine-aligned custom MCP statusline for **Codex CLI (`v0.173.0+`)** — zero runtime dependencies, single-file Node ESM bundle (`dist/index.mjs`), supporting both **MCP `2026-07-28`** and **Legacy `2025-06-18`**.
+Custom MCP statusline for **Codex CLI (`v0.174.0+` / `v0.175.0`)**, visually aligned to [agy-zh-pack](https://github.com/ncdeng/agy-zh-pack) and [CCometixLine](https://github.com/Haleclipse/CCometixLine) — zero runtime dependencies, single-file Node ESM bundle (`dist/index.mjs`), **pure MCP `2026-07-28`**.
 
 ## Highlights
 
-- **Aligned to `Haleclipse/CCometixLine` terminal aesthetics**:
-  - Three-layer rendering pipeline (`Metric → Piece(Role) → Painter(Palette + Skin) → UiTree`)
-  - **10 curated palettes** (`terminal`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `rose-pine`, `gruvbox-dark`, `gruvbox-light`, `nord`, `cometix-dark`, `cometix-light`) with WCAG AA (≥ 4.5:1) contrast enforcement on filled skins
-  - **4 skins** (`plain`, `pill`, `powerline`, `bracket`) with automatic ASCII degradation (`pill`/`powerline` → `bracket`)
-  - **Dual-line `Pace ▀` quota bars** (`5h` & `7d`): upper half = usage%, lower half = elapsed window%, run-length merged to ≤ 9 UiTree nodes regardless of bar width, paired with `⇡` / `⇣` / `±` pace delta
-  - **Mutually exclusive context widget**: choose `bar`, `gauge` (Nerd Font 8-slice ring / Unicode 5-slice), or `text` — never cluttered
-- **Built for Codex CLI `v0.173.0+`**:
-  - True independent **flush-right alignment on both lines** via `RowProps.justify: "between"` + zero-height forced group divider
-  - **Dual MCP stdio lifecycle**: native `2026-07-28` (`server/discover`, `resultType: "complete"`, `ttlMs: 0`, `cacheScope: "private"`) + seamless `2025-06-18` (`initialize`, `ping`) fallback
-  - **Shared-connection safe (`#62552`)**: per-`thread.id` isolation, bounded LRU caches, non-blocking SWR Git with worktree detection & max 3 concurrent refreshes, atomic config hot-reload, decoupled `session` vs `today` cost ledger with native-over-estimate correction
-  - **AI + Worktree ergonomics**: compact Git (`branch*`, `⑂`/`wt` worktree marker, `↑↓`, `+add/-del`), auto-hiding permission safety badge (`⚠AUTO` / `⚠UNSAFE` shown only when approval is `never` or sandbox is disabled/unrestricted), and an optional rightmost `eggLink` (`http(s)://` hyperlink slot, hidden when unset)
+- **Aligned to `agy-zh-pack` + `CCometixLine` Aesthetics**:
+  - **2-line balanced left-to-right visual flow (Plan A)** with crisp icons on every segment (no awkward wide empty gaps in the middle of telemetry):
+    - Line 1 (workspace & live context): `󰖙 Model · effort │ 󰉋 dir │ 󰊢 branch* ↑2 +148/-39 │ 󰪢 61% · 311k │  98% hit │ ● working` + rightmost optional `badge` & `eggLink` via native `spacer` (model icon dynamically matches `Sol` 太阳 / `Luna` 月亮 / `Terra` 地球 / `Astra` 星辰; `dir` auto-deduplicates when a linked worktree matches the branch name)
+    - Line 2 (spend, timing & quotas): `󰄔 $4.49 │  $12.80 today │  11s │ 󰥔 5h ━━──── 38% · 14:30 · ↑3% │  7d ━━──── 41% · Thu 09:00 · ↓3%`
+  - **17 curated palettes** derived from `agy-zh-pack` (8 themes × Dark & Light: `cometix` default, `catppuccin`, `tokyo-night`, `rose-pine`, `gruvbox`, `nord`, `dracula`, `mono`) + `terminal` ANSI fallback, with **APCA (`|Lc|`) + OKLab (`ΔE_OK`) dark-shader normalization** (legible on dark/emerald shader terminals, crisp hierarchy `primary > muted > dot > rail`, automatic adjacent-segment separation in `powerline`)
+  - **70% / 90% severity thresholds**: normal metrics keep their signature palette color until 70% (Warn) and 90% (Crit); pace deltas use native-font green `↓` (slower) and amber `↑` (faster), omitting `0%`
+  - **Sleek `thin` quota bar by default** (`━━━───` matching `agy-zh-pack`, with visible subtle rail and zero chunky block squares) plus optional dual-line `pace` (`▀/▄/─`), `shapes` (`▰▱`), `blocks` (`█░`), or `none`
+  - **Mutually exclusive context widget**: default `"gauge"` (Nerd Font 8-slice pie ring `\u{f0a9e}..\u{f0aa5}` / Unicode `○◔◑◕●`), or `"bar"` / `"text"`
+  - **4 skins**: `plain` (default), `pill`, `powerline`, `bracket` (filled skins auto-degrade cleanly to `bracket` whenever `glyphs !== "nerd"`)
+- **Native Codex CLI `v0.174.0+` / `v0.175.0` Engine**:
+  - Native `col` + `row` + `spacer` + `preserveWhitespace` + `badge` + `icon` (zero `gap: 65536` or `\u00A0` hacks)
+  - **Pure MCP `2026-07-28` stdio server**: strict per-request `_meta` validation, `server/discover` → `["2026-07-28"]`, `-32022` on unsupported versions, `-32602` on missing metadata or unknown URI; installer automatically enables `[features] mcp_2026_07_28 = true`, `tui_extensions_statusline = true`, and `[mcp_servers.codex-cometix.env] CODEX_MCP_PROTOCOL_VERSION = "2026-07-28"`
+  - **Shared-connection safe**: per-`thread.id` isolation, bounded LRU caches, non-blocking SWR Git with `GIT_*` env isolation & smart linked-worktree dir/branch deduplication, owner-verified atomic daily cost ledger (`cometix-ledger-v2.json`, with `CCometixLine`-style `banked` protection so `/clear` or mid-day counter resets never lose prior same-day spend), honest session/turn timer (zero fabricated `t/s`)
+  - **Reserved rightmost hyperlink slot (`eggLink`)**: 2–5 CJK chars (2–10 display columns) + strict `http(s)://` URL pushed cleanly to the right edge of Line 1 via `{ type: "spacer" }`, rendered with real clickable OSC 8 hyperlinks in preview
 
 ## Quick Start
 
-```bash
+```powershell
 cd statuslines/codex-cometix
 npm install
 npm run check          # typecheck + esbuild bundle + full test suite
@@ -27,44 +30,60 @@ node dist/index.mjs install
 
 Then restart Codex CLI (or run `/statusline` and select **Cometix · Statusline**).
 
-To remove from `$CODEX_HOME/config.toml`:
+To uninstall from `$CODEX_HOME/config.toml`:
 
-```bash
+```powershell
 node dist/index.mjs uninstall
 ```
 
 ## Live Terminal Preview
 
-```bash
-# Default 2-line preview
+One command previews the default `cometix` statusline with the built-in demo `eggLink` on your terminal's real transparent background:
+
+```powershell
 node dist/index.mjs preview
+```
 
-# Compare all 4 skins with a palette & optional rightmost link slot
-node dist/index.mjs preview --all-skins --palette catppuccin-mocha \
-  --egg-label "摸大肥鱼" --egg-href "http://127.0.0.1:49152/dance"
+Optional preview flags:
 
-# Compare all 10 palettes
-node dist/index.mjs preview --all-palettes --skin pill
+```powershell
+# Full showcase: celestial model icons + thin vs pace + all 4 skins × all 17 palettes
+node dist/index.mjs preview --all
 
-# 1-line minimal preset with ASCII fallback
-node dist/index.mjs preview --preset minimal --skin pill --glyphs ascii --width 100
+# Compare all 9 dark palettes (transparent background)
+node dist/index.mjs preview --all-palettes
+
+# Compare all 8 light palettes (on simulated light cards)
+node dist/index.mjs preview --all-palettes --light
+
+# Compare all 4 skins or try the CCometixLine dual-line pace bar
+node dist/index.mjs preview --all-skins --palette cometix
+node dist/index.mjs preview --quota-bar pace --palette tokyo-night
+
+# Customize or hide the rightmost hyperlink slot
+node dist/index.mjs preview --egg-label "大肥鱼" --egg-href "http://127.0.0.1:49152/dance"
+node dist/index.mjs preview --no-egg
 ```
 
 ## Configuration
 
-Create `$CODEX_HOME/cometix-statusline.json` (defaults to `~/.codex/cometix-statusline.json`, override with `CODEX_COMETIX_CONFIG`). Changes hot-reload automatically on the next 1s poll without restarting Codex.
+Create `$CODEX_HOME/cometix-statusline.json` (defaults to `~/.codex/cometix-statusline.json`, override with `CODEX_COMETIX_CONFIG`). Changes hot-reload automatically without restarting Codex.
 
 ```json
 {
   "preset": "default",
   "skin": "plain",
-  "palette": "catppuccin-mocha",
+  "palette": "cometix",
   "glyphs": "nerd",
   "percentMode": "used",
-  "contextWidget": "bar",
+  "contextWidget": "gauge",
+  "quotaBar": "thin",
   "barWidth": 8,
   "quotaBarWidth": 6,
-  "eggLink": null,
+  "eggLink": {
+    "label": "摸大肥鱼",
+    "href": "http://127.0.0.1:49152/dance"
+  },
   "modules": {
     "runState": true,
     "permissions": true,
@@ -73,7 +92,6 @@ Create `$CODEX_HOME/cometix-statusline.json` (defaults to `~/.codex/cometix-stat
     "gitLines": true,
     "cache": true,
     "quotas": true,
-    "paceBar": true,
     "cost": true,
     "todayCost": true,
     "timer": true
@@ -82,56 +100,19 @@ Create `$CODEX_HOME/cometix-statusline.json` (defaults to `~/.codex/cometix-stat
 }
 ```
 
+Set `"eggLink": null` (default) to omit the hyperlink slot (0 UiTree nodes).
+
 ### Optional Pricing Fallback (No Built-in Hardcoded Table)
 
-`codex-cometix` v2 does **not** ship a hardcoded model price list. It prefers Codex's native `usage.cost.total_cost_usd`. If you want local token-cost estimation when native cost is absent, supply either:
-- `pricingOverrides` in `cometix-statusline.json`, or
-- `$CODEX_HOME/cometix-prices.json` (supports both flat `{ "model-slug": { "inputPerMillion": ..., "cachedInputPerMillion": ..., "outputPerMillion": ... } }` and `agy-zh-pack` date-tiered `{ "models": { ... } }` format).
+`codex-cometix` prefers Codex's native `usage.cost.total_cost_usd` (mirroring `CCometixLine`). When native cost is absent, supply either:
+- `pricingOverrides` in `cometix-statusline.json` (highest priority), or
+- `$CODEX_HOME/cometix-prices.json` (supports both flat `{ "model-slug": { "inputPerMillion": ..., "cachedInputPerMillion": ..., "cacheWritePerMillion": ..., "outputPerMillion": ... } }` and `agy-zh-pack` date-tiered `{ "models": { ... } }` format with `{ in, cache, cw?, out }`).
 
-### Optional Rightmost Hyperlink Slot (`eggLink`)
-
-Codex `0.173.0` validates `LinkHref` strictly as an absolute `http://` or `https://` URL with a non-empty host (≤ 8 KiB, no control characters). Configure `eggLink` with a short label (1–10 display columns, e.g. 2–5 CJK characters):
-
-```json
-{
-  "eggLink": {
-    "label": "摸大肥鱼",
-    "href": "http://127.0.0.1:49152/dance"
-  }
-}
-```
-
-Unset or invalid URLs are silently omitted (0 nodes).
-
-## Architecture
-
-```text
-src/
-├── index.ts                 # CLI & stdio MCP entrypoint
-├── protocol/
-│   ├── types.ts             # Codex v0.173.0 UiTree / StatuslineState contract + validator
-│   └── mcp-server.ts        # Dual-protocol stdio JSON-RPC (MCP 2026-07-28 + 2025-06-18)
-├── config/
-│   ├── schema.ts            # Atomic-reload UserConfig loader ($CODEX_HOME aware)
-│   └── models-cache.ts      # models_cache.json + optional cometix-prices.json reader
-├── collectors/
-│   ├── git.ts               # Non-blocking SWR Git collector (worktree + max 3 concurrency)
-│   ├── ledger.ts            # Source-isolated daily cost ledger (native > estimated + 30d compaction)
-│   └── session-tracker.ts   # Multi-thread RenderContext aggregator (bounded LRU, decoupled cost)
-├── design/
-│   ├── palettes.ts          # 10 CCometixLine / agy-zh-pack palettes + WCAG contrast helpers
-│   ├── glyphs.ts            # Nerd / Unicode / ASCII glyph sets & 8-slice gauge rings
-│   ├── painter.ts           # Role -> Palette -> Skin painter + Pace run-length merging
-│   └── renderer.ts          # Pure UiTree layout engine (root justify:between + 3-tier fallback)
-└── cli/
-    ├── ansi.ts              # Faithful Codex v0.173.0 justify ANSI preview renderer
-    ├── preview.ts           # Multi-skin / multi-palette CLI previewer
-    └── installer.ts         # Lossless TOML config installer/uninstaller
-```
+`cacheWritePerMillion` (alias `cw` / `cache_write_per_million`) is optional and defaults to `inputPerMillion` when omitted. Daily totals in `cometix-ledger-v2.json` automatically bank prior same-day spend across `/clear` or session counter resets (`0 → 4 → 0 → 1.5 = $5.50`).
 
 ## Development
 
-```bash
+```powershell
 npm run typecheck   # tsc --noEmit
 npm run build       # esbuild -> dist/index.mjs
 npm test            # bundle & run node --test suite

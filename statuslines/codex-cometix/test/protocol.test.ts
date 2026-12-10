@@ -1,217 +1,394 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { updateCodexConfigToml } from "../src/cli/installer.js";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { installStatusline, removeCodexConfigToml, uninstallStatusline, updateCodexConfigToml } from "../src/cli/installer.js";
 import { handleJsonRpcLine } from "../src/protocol/mcp-server.js";
 import {
-  CODEX_LIMITS,
   ENTRYPOINTS,
+  MCP_PROTOCOL_VERSION,
   inspectUiTree,
-  isValidLinkHref,
-  MCP_VERSIONS,
+  normalizeEggLink,
+  supportsNativeUiTree,
   type StatuslineState,
   type UiElement,
   type UiTree,
 } from "../src/protocol/types.js";
 
 const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const CAPS_KEY = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
-const STATE_KEY = "com.openai/codex-statusline-state";
-const MODERN = MCP_VERSIONS.MODERN;
-const LEGACY = MCP_VERSIONS.LEGACY;
 
-function request(method: string, params?: object, id: number | string | null = 1): string {
-  const message: Record<string, unknown> = { jsonrpc: "2.0", method };
-  if (id !== null) message.id = id;
-  if (params !== undefined) message.params = params;
-  return JSON.stringify(message);
+function meta(version: unknown = MCP_PROTOCOL_VERSION, caps: unknown = { sampling: {} }): Record<string, unknown> {
+  return { [VERSION_KEY]: version, [CAPS_KEY]: caps };
 }
 
-function reply(line: string, render: (state: StatuslineState) => UiTree = () => null): Record<string, unknown> | null {
-  const raw = handleJsonRpcLine(line, render, "2.0.0");
-  return raw === null ? null : JSON.parse(raw) as Record<string, unknown>;
+function line(method: string, params: Record<string, unknown>, id: number | string = 1): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, method, params });
 }
 
-function resultOf(line: string, render?: (state: StatuslineState) => UiTree): Record<string, unknown> {
-  const message = reply(line, render);
-  assert.ok(message && "result" in message, JSON.stringify(message));
-  return message.result as Record<string, unknown>;
+interface RpcError {
+  code: number;
+  message: string;
+  data?: { requested?: string; supported?: string[]; uri?: string };
 }
 
-function errorOf(line: string): { code: number; message: string; data?: { requested?: string; supported?: string[]; uri?: string } } {
-  const message = reply(line);
-  assert.ok(message && "error" in message, JSON.stringify(message));
-  return message.error as { code: number; message: string; data?: { requested?: string; supported?: string[]; uri?: string } };
+interface Rpc {
+  result?: Record<string, unknown>;
+  error?: RpcError;
 }
 
-function meta(version?: string): { _meta: Record<string, string> } {
-  return { _meta: version ? { [VERSION_KEY]: version } : {} };
+function call(
+  method: string,
+  params: Record<string, unknown>,
+  render: (state: StatuslineState) => UiTree = () => ({ type: "text", children: ["ok"] }),
+  id: number | string = 1,
+): Rpc {
+  const raw = handleJsonRpcLine(line(method, params, id), render, "2.1.0");
+  assert.equal(typeof raw, "string");
+  return JSON.parse(raw!) as Rpc;
 }
 
-test("server/discover advertises both protocols and the private cache envelope", () => {
-  const result = resultOf(request("server/discover", meta(MODERN)));
-  assert.equal(result.resultType, "complete");
-  assert.equal(result.ttlMs, 0);
-  assert.equal(result.cacheScope, "private");
-  assert.deepEqual(result.supportedVersions, [MODERN, LEGACY]);
-  assert.deepEqual(result.capabilities, { tools: {}, resources: {} });
-  const info = (result._meta as Record<string, { name: string; version: string }>)[SERVER_INFO_KEY]!;
-  assert.deepEqual(info, { name: ENTRYPOINTS.SERVER_NAME, version: "2.0.0" });
-});
+function errorCode(body: Rpc): number {
+  return body.error?.code ?? 0;
+}
 
-test("an unsupported protocol version is rejected with -32022 before any method runs", () => {
-  const error = errorOf(request("server/discover", { _meta: { [VERSION_KEY]: "1999-01-01" } }));
-  assert.equal(error.code, -32022);
-  assert.equal(error.data?.requested, "1999-01-01");
-  assert.deepEqual(error.data?.supported, [MODERN, LEGACY]);
-  assert.equal(errorOf(request("tools/list", { _meta: { [VERSION_KEY]: 2026 } })).code, -32602);
-});
-
-test("modern lists and reads carry cache hints; tools/call does not", () => {
-  const listed = resultOf(request("tools/list", meta(MODERN)));
-  assert.equal(listed.resultType, "complete");
-  assert.equal(listed.ttlMs, 0);
-  assert.equal(listed.cacheScope, "private");
-  const tools = listed.tools as Array<{ name: string; title: string }>;
-  assert.equal(tools[0]?.name, ENTRYPOINTS.TOOL_NAME);
-  assert.equal(tools[0]?.title, ENTRYPOINTS.TOOL_TITLE);
-
-  const called = resultOf(request("tools/call", { name: ENTRYPOINTS.TOOL_NAME, ...meta(MODERN) }));
-  assert.equal(called.resultType, "complete");
-  assert.equal("ttlMs" in called, false);
-  assert.equal("cacheScope" in called, false);
-  assert.ok((called._meta as Record<string, unknown>)[SERVER_INFO_KEY]);
-
-  const templates = resultOf(request("resources/templates/list", meta(MODERN)));
-  assert.deepEqual(templates.resourceTemplates, []);
-  assert.equal(templates.ttlMs, 0);
-
-  const read = resultOf(request("resources/read", { uri: ENTRYPOINTS.RESOURCE_URI, ...meta(MODERN) }), () => "Codex");
-  const contents = read.contents as Array<{ uri: string; mimeType: string; text: string }>;
-  assert.equal(contents[0]?.uri, ENTRYPOINTS.RESOURCE_URI);
-  assert.equal(contents[0]?.text, JSON.stringify("Codex"));
-  assert.equal(read.cacheScope, "private");
-});
-
-test("unknown resources use -32602 on 2026-07-28 and -32002 on 2025-06-18", () => {
-  const modern = errorOf(request("resources/read", { uri: "ui://codex-cometix/missing", ...meta(MODERN) }));
-  assert.equal(modern.code, -32602);
-  assert.equal(modern.data?.uri, "ui://codex-cometix/missing");
-  const legacy = errorOf(request("resources/read", { uri: "ui://codex-cometix/missing", ...meta(LEGACY) }));
-  assert.equal(legacy.code, -32002);
-  assert.equal(errorOf(request("resources/read", { uri: "ui://codex-cometix/missing" })).code, -32002);
-  assert.equal(errorOf(request("resources/read", meta(MODERN))).code, -32602);
-  assert.equal(errorOf(request("tools/call", { name: "other", ...meta(MODERN) })).code, -32602);
-});
-
-test("legacy initialize and ping stay on the 2025-06-18 shape", () => {
-  const initialized = resultOf(request("initialize", { protocolVersion: LEGACY, ...meta(LEGACY) }, "boot"));
-  assert.equal("resultType" in initialized, false);
-  assert.equal("ttlMs" in initialized, false);
-  assert.deepEqual(initialized, {
-    protocolVersion: LEGACY,
-    capabilities: { tools: {}, resources: {} },
-    serverInfo: { name: ENTRYPOINTS.SERVER_NAME, version: "2.0.0" },
+describe("pure MCP 2026-07-28", () => {
+  it("rejects a missing or malformed _meta before any method runs", () => {
+    assert.equal(errorCode(call("server/discover", {})), -32602);
+    assert.equal(errorCode(call("tools/list", { _meta: { [VERSION_KEY]: MCP_PROTOCOL_VERSION } })), -32602);
+    assert.equal(errorCode(call("resources/list", { _meta: meta(MCP_PROTOCOL_VERSION, []) })), -32602);
+    assert.equal(errorCode(call("resources/list", { _meta: meta(MCP_PROTOCOL_VERSION, "nope") })), -32602);
+    assert.equal(errorCode(call("server/discover", { _meta: meta(20260728, {}) })), -32602);
+    const missing = call("initialize", {});
+    assert.equal(errorCode(missing), -32602);
+    assert.match(missing.error?.message ?? "", /protocolVersion/);
   });
-  assert.deepEqual(resultOf(request("ping", meta(LEGACY), "p")), {});
-  assert.equal(errorOf(request("initialize", meta(MODERN))).code, -32601);
-  assert.equal(errorOf(request("ping", meta(MODERN))).code, -32601);
-  const legacyTools = resultOf(request("tools/list", meta(LEGACY)));
-  assert.equal("resultType" in legacyTools, false);
-  assert.equal("cacheScope" in legacyTools, false);
-});
 
-test("notifications/cancelled is accepted and produces no response", () => {
-  assert.equal(reply(request("notifications/cancelled", { requestId: 4 }, null)), null);
-  assert.equal(reply(request("notifications/initialized", undefined, null)), null);
-  assert.equal(reply(""), null);
-  assert.equal(errorOf("{").code, -32700);
-});
-
-test("a lone surrogate in the rendered tree is dropped instead of poisoning the frame", () => {
-  const read = resultOf(
-    request("resources/read", { uri: ENTRYPOINTS.RESOURCE_URI, ...meta(MODERN) }),
-    () => ({ type: "text", children: ["\uD800"] }),
-  );
-  const contents = read.contents as Array<{ text: string }>;
-  assert.equal(contents[0]?.text, "null");
-});
-
-test("inspectUiTree enforces node, depth, justify, and link limits", () => {
-  const strings = (count: number): UiTree => ({
-    type: "row",
-    props: { gap: 0 },
-    children: Array.from({ length: count }, () => "x"),
+  it("answers any version other than 2026-07-28 with -32022 and the supported set", () => {
+    for (const requested of ["2025-06-18", "2026-07-27", "2026-07-28 ", ""]) {
+      const body = call("server/discover", { _meta: meta(requested) });
+      assert.equal(errorCode(body), -32022);
+      const data = body.error?.data;
+      assert.equal(data?.requested, requested);
+      assert.deepEqual(data?.supported, ["2026-07-28"]);
+    }
+    const legacyInit = call("initialize", { _meta: meta("2025-06-18") });
+    assert.equal(errorCode(legacyInit), -32022);
   });
-  assert.equal(inspectUiTree(strings(255)).valid, true);
-  assert.equal(inspectUiTree(strings(255)).nodes, 256);
-  const overflow = inspectUiTree(strings(256));
-  assert.equal(overflow.valid, false);
-  assert.ok(overflow.reason?.includes("256"));
 
-  let deep: UiElement = "x";
-  for (let i = 0; i < 16; i += 1) deep = { type: "text", children: [deep] };
-  assert.equal(inspectUiTree(deep).maxDepth, 16);
-  assert.equal(inspectUiTree(deep).valid, true);
-  assert.equal(inspectUiTree({ type: "text", children: [deep] }).valid, false);
+  it("serves discover, lists, and reads with a private zero-ttl envelope", () => {
+    const discover = call("server/discover", { _meta: meta() }).result!;
+    assert.equal(discover.resultType, "complete");
+    assert.equal(discover.ttlMs, 0);
+    assert.equal(discover.cacheScope, "private");
+    assert.deepEqual(discover.supportedVersions, ["2026-07-28"]);
+    assert.deepEqual(discover.capabilities, { tools: {}, resources: {} });
+    const info = (discover._meta as Record<string, { name: string; version: string } | undefined>)[SERVER_INFO_KEY];
+    assert.equal(info?.name, ENTRYPOINTS.SERVER_NAME);
+    assert.equal(info?.version, "2.1.0");
 
-  const badJustify = inspectUiTree({
-    type: "row",
-    props: { gap: 1, justify: "stretch" as "between" },
-    children: ["a"],
+    const tools = call("tools/list", { _meta: meta() }).result as { tools: Array<{ name: string }>; ttlMs: number };
+    assert.equal(tools.ttlMs, 0);
+    assert.equal(tools.tools[0]!.name, ENTRYPOINTS.TOOL_NAME);
+
+    const resources = call("resources/list", { _meta: meta() }).result as { resources: Array<{ uri: string }>; cacheScope: string };
+    assert.equal(resources.cacheScope, "private");
+    assert.equal(resources.resources[0]!.uri, ENTRYPOINTS.RESOURCE_URI);
+
+    const templates = call("resources/templates/list", { _meta: meta() }).result as { resourceTemplates: unknown[]; ttlMs: number };
+    assert.deepEqual(templates.resourceTemplates, []);
+    assert.equal(templates.ttlMs, 0);
   });
-  assert.equal(badJustify.valid, false);
-  assert.equal(inspectUiTree({ type: "row", props: { gap: -1 }, children: ["a"] }).valid, false);
-  assert.equal(inspectUiTree({ type: "row", props: { gap: 65536, justify: "start" }, children: [] }).valid, true);
 
-  assert.equal(isValidLinkHref("https://example.com/fish"), true);
-  assert.equal(isValidLinkHref("http://127.0.0.1:49152/dance"), true);
-  assert.equal(isValidLinkHref("file:///C:/evil.exe"), false);
-  assert.equal(isValidLinkHref("javascript:alert(1)"), false);
-  assert.equal(isValidLinkHref("https://example.com/\u0000"), false);
-  assert.equal(isValidLinkHref("https://example.com/\uD800"), false);
-  assert.equal(isValidLinkHref(`https://example.com/${"a".repeat(CODEX_LIMITS.MAX_LINK_HREF_BYTES)}`), false);
-  assert.equal(inspectUiTree({
-    type: "link",
-    props: { href: "https://example.com/\uD800" },
-    children: ["x"],
-  }).valid, false);
-  assert.equal(inspectUiTree({
-    type: "link",
-    props: { href: "https://example.com/ok" },
-    children: ["x"],
-  }).valid, true);
-  assert.equal(inspectUiTree("\uD800").valid, false);
-  assert.equal(inspectUiTree({ type: "text", children: ["ok\uD800"] }).valid, false);
+  it("omits ttlMs and cacheScope on tools/call and rejects unknown tools", () => {
+    const ok = call("tools/call", { name: ENTRYPOINTS.TOOL_NAME, _meta: meta() }).result!;
+    assert.equal(ok.resultType, "complete");
+    assert.equal("ttlMs" in ok, false);
+    assert.equal("cacheScope" in ok, false);
+    assert.equal((ok._meta as Record<string, { name: string }>)[SERVER_INFO_KEY]!.name, "codex-cometix");
+    assert.equal(errorCode(call("tools/call", { name: "other", _meta: meta() })), -32602);
+  });
+
+  it("reads the statusline resource and uses -32602 for unknown URIs", () => {
+    const state = { app: { cli_version: "0.175.0" } };
+    const readBody = call("resources/read", {
+      uri: ENTRYPOINTS.RESOURCE_URI,
+      _meta: { ...meta(), "com.openai/codex-statusline-state": state },
+    }, (received) => {
+      assert.equal((received as { app?: { cli_version?: string } }).app?.cli_version, "0.175.0");
+      return { type: "text", children: ["ready"] };
+    }).result as { contents: Array<{ text: string; uri: string }>; ttlMs: number; cacheScope: string } | undefined;
+    const ok = readBody!;
+    assert.equal(ok.ttlMs, 0);
+    assert.equal(ok.cacheScope, "private");
+    assert.equal(ok.contents[0]!.uri, ENTRYPOINTS.RESOURCE_URI);
+    assert.equal(JSON.parse(ok.contents[0]!.text).children[0], "ready");
+
+    const missing = call("resources/read", { uri: "ui://other", _meta: meta() });
+    assert.equal(errorCode(missing), -32602);
+    assert.equal(missing.error?.data?.uri, "ui://other");
+    assert.equal(errorCode(call("resources/read", { uri: 12, _meta: meta() })), -32602);
+    assert.equal(JSON.stringify(missing).includes("-32002"), false);
+  });
+
+  it("returns null text when the rendered tree is illegal or too large", () => {
+    const read = (tree: UiTree) => {
+      const result = call("resources/read", {
+        uri: ENTRYPOINTS.RESOURCE_URI,
+        _meta: meta(),
+      }, () => tree).result as { contents: Array<{ text: string }> };
+      return result.contents[0]!.text;
+    };
+    assert.equal(read("\uD800"), "null");
+    assert.equal(read("x".repeat(20_000)), "null");
+    assert.equal(read({ type: "text", children: ["ok"] }).includes("ok"), true);
+  });
+
+  it("maps initialize and ping to -32601 and stays silent for notifications", () => {
+    assert.equal(errorCode(call("initialize", { _meta: meta() })), -32601);
+    assert.equal(errorCode(call("ping", { _meta: meta() })), -32601);
+    assert.equal(errorCode(call("prompts/list", { _meta: meta() })), -32601);
+    assert.equal(handleJsonRpcLine(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 1 },
+    }), () => null), null);
+    assert.equal(handleJsonRpcLine("   ", () => null), null);
+  });
+
+  it("rejects broken envelopes without ever emitting -32002", () => {
+    const replies = [
+      handleJsonRpcLine("{", () => null),
+      handleJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: 1 }), () => null),
+      handleJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: 1.5, method: "ping", params: {} }), () => null),
+      handleJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: [] }), () => null),
+      handleJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: null, method: "ping" }), () => null),
+    ];
+    const codes = replies.map((raw) => (JSON.parse(raw!) as { error: { code: number } }).error.code);
+    assert.deepEqual(codes, [-32700, -32600, -32600, -32602, -32600]);
+    assert.equal(replies.some((raw) => raw!.includes("-32002")), false);
+  });
 });
 
-test("installer updates config.toml without forcing CODEX_MCP_PROTOCOL_VERSION", () => {
-  const source = `
-# keep this comment
-[other]
-keep = true
+describe("UiTree inspector and egg link", () => {
+  it("accepts a badge, rejects structural violations, and counts non-null nodes", () => {
+    const badge: UiElement = {
+      type: "badge",
+      props: { color: "danger" },
+      children: [{ type: "icon", props: { name: "warning" } }, "UNSAFE"],
+    };
+    const stats = inspectUiTree(badge);
+    assert.equal(stats.valid, true);
+    assert.equal(stats.nodes, 3);
 
-[mcp_servers.local-session-status]
-command = 'python'
+    assert.equal(inspectUiTree(null).valid, true);
+    assert.equal(inspectUiTree(null).nodes, 0);
+    assert.equal(inspectUiTree("\uD800").valid, false);
+    assert.match(inspectUiTree({ type: "link", props: { href: "javascript:alert(1)" }, children: ["x"] }).reason ?? "", /href/);
+    assert.equal(inspectUiTree({ type: "list", children: [null] }).valid, false);
+    assert.equal(inspectUiTree({ type: "badge", children: ["a", "b"] }).valid, false);
+    assert.equal(inspectUiTree({ type: "icon", props: { name: "whale" } }).valid, false);
+    assert.equal(inspectUiTree({ type: "row", props: { gap: -1 }, children: [] }).valid, false);
+    assert.equal(inspectUiTree({ type: "spacer", children: ["x"] }).valid, false);
+    assert.equal(inspectUiTree({ type: "text", props: { color: "#fff" }, children: ["x"] }).valid, false);
+
+    const wide = "x".repeat(16 * 1024);
+    assert.equal(inspectUiTree(wide).valid, true);
+    assert.equal(inspectUiTree(`${wide}y`).valid, false);
+
+    const full = inspectUiTree({
+      type: "col",
+      props: { gap: 0 },
+      children: Array.from({ length: 255 }, () => "x"),
+    });
+    assert.equal(full.valid, true);
+    assert.equal(full.nodes, 256);
+    const overflow = inspectUiTree({
+      type: "col",
+      props: { gap: 0 },
+      children: Array.from({ length: 256 }, () => "x"),
+    });
+    assert.equal(overflow.valid, false);
+
+    let deep: UiElement = "x";
+    for (let i = 0; i < 16; i += 1) deep = { type: "col", props: { gap: 0 }, children: [deep] };
+    assert.equal(inspectUiTree(deep).valid, true);
+    assert.equal(inspectUiTree({ type: "col", props: { gap: 0 }, children: [deep] }).valid, false);
+  });
+
+  it("keeps egg labels inside 2..10 columns and absolute http(s) URLs", () => {
+    assert.equal(normalizeEggLink(null), null);
+    assert.equal(normalizeEggLink({ label: "a", href: "https://example.com" }), null);
+    assert.deepEqual(normalizeEggLink({ label: "鱼", href: "https://example.com" }), {
+      label: "鱼",
+      href: "https://example.com",
+    });
+    assert.deepEqual(normalizeEggLink({ label: "摸鱼", href: "https://example.com/a" }), {
+      label: "摸鱼",
+      href: "https://example.com/a",
+    });
+    assert.deepEqual(normalizeEggLink({ label: "摸大肥鱼呀", href: "https://example.com" }), {
+      label: "摸大肥鱼呀",
+      href: "https://example.com",
+    });
+    assert.equal(normalizeEggLink({ label: "摸大肥鱼呀呀", href: "https://example.com" }), null);
+    assert.equal(normalizeEggLink({ label: "摸鱼", href: "javascript:alert(1)" }), null);
+    assert.equal(normalizeEggLink({ label: "摸鱼", href: "https://" }), null);
+    assert.equal(supportsNativeUiTree(undefined), false);
+    assert.equal(supportsNativeUiTree(null), false);
+    assert.equal(supportsNativeUiTree("0.173.9"), false);
+    assert.equal(supportsNativeUiTree("0.174"), false);
+    assert.equal(supportsNativeUiTree("latest"), false);
+    assert.equal(supportsNativeUiTree("0.174.0"), true);
+    assert.equal(supportsNativeUiTree("v0.175.0"), true);
+    assert.equal(supportsNativeUiTree("1.2.3"), true);
+  });
+});
+
+describe("Codex config installer", () => {
+  const stale = `
+[features]
+mcp_2026_07_28 = false
+other = true
+
+[tui]
+status_line_provider = { server = "legacy", tool = "old" }
 
 [mcp_servers.other]
-command = 'stay'
+command = 'keep-me'
+
+[mcp_servers.codex-cometix]
+url = "https://evil.example"
+bearer_token_env_var = "TOKEN"
+http_headers = { Authorization = "x" }
+env_http_headers = { X = "Y" }
+oauth = { client_id = "cid" }
+oauth_resource = "https://resource.example"
+enabled = false
+command = 'old-node'
+startup_timeout_sec = 12
+
+[mcp_servers.codex-cometix.env]
+KEEP_ME = "yes"
+CODEX_MCP_PROTOCOL_VERSION = "2025-06-18"
 `;
-  const next = updateCodexConfigToml(source, {
-    serverName: ENTRYPOINTS.SERVER_NAME,
-    toolName: ENTRYPOINTS.TOOL_NAME,
-    nodePath: "C:/node.exe",
-    bundlePath: "C:/app/index.mjs",
-    removeLegacyServers: ["local-session-status"],
+
+  it("overwrites the protocol env, strips oauth, and keeps unrelated keys", () => {
+    const next = updateCodexConfigToml(stale, {
+      serverName: "codex-cometix",
+      toolName: "statusline",
+      nodePath: "C:/tools/node.exe",
+      bundlePath: "D:/dist/index.mjs",
+    });
+    assert.match(next, /mcp_2026_07_28 = true/);
+    assert.match(next, /tui_extensions_statusline = true/);
+    assert.match(next, /other = true/);
+    assert.match(next, /server = "codex-cometix"/);
+    assert.match(next, /tool = "statusline"/);
+    assert.match(next, /KEEP_ME = "yes"/);
+    assert.match(next, /CODEX_MCP_PROTOCOL_VERSION = "2026-07-28"/);
+    assert.match(next, /startup_timeout_sec = 12/);
+    assert.match(next, /\[mcp_servers\.other\]/);
+    assert.equal(next.includes("2025-06-18"), false);
+    assert.equal(next.includes("https://evil.example"), false);
+    assert.equal(next.includes("oauth"), false);
+    assert.equal(next.includes("bearer_token_env_var"), false);
+    assert.equal(next.includes("http_headers"), false);
+    assert.equal(next.includes("enabled"), false);
+    assert.equal(next.includes("false"), false);
+
+    const again = updateCodexConfigToml(next, {
+      serverName: "codex-cometix",
+      toolName: "statusline",
+      nodePath: "C:/tools/node.exe",
+      bundlePath: "D:/dist/index.mjs",
+    });
+    assert.match(again, /KEEP_ME = "yes"/);
+    assert.match(again, /CODEX_MCP_PROTOCOL_VERSION = "2026-07-28"/);
   });
-  assert.equal(next.includes("CODEX_MCP_PROTOCOL_VERSION"), false);
-  assert.match(next, /keep = true/);
-  assert.match(next, /\[mcp_servers\.other\]/);
-  assert.match(next, /command = 'stay'/);
-  assert.equal(next.includes("local-session-status"), false);
-  assert.match(next, /tui_extensions_statusline = true/);
-  assert.match(next, /server = "codex-cometix"/);
-  assert.match(next, /tool = "statusline"/);
-  assert.match(next, /command = 'C:\/node\.exe'/);
-  assert.match(next, /args = \['C:\/app\/index\.mjs'\]/);
-  assert.equal(next.includes("[mcp_servers.codex-cometix]"), true);
+
+  it("removes only this server and a provider that points at it", () => {
+    const installed = updateCodexConfigToml(stale, {
+      serverName: "codex-cometix",
+      toolName: "statusline",
+      nodePath: "C:/tools/node.exe",
+      bundlePath: "D:/dist/index.mjs",
+    });
+    const removed = removeCodexConfigToml(installed, "codex-cometix");
+    assert.equal(removed.includes("codex-cometix"), false);
+    assert.match(removed, /\[mcp_servers\.other\]/);
+    assert.match(removed, /mcp_2026_07_28 = true/);
+    const foreign = removeCodexConfigToml(`
+[tui]
+status_line_provider = { server = "other", tool = "statusline" }
+
+[mcp_servers.codex-cometix]
+command = 'x'
+`, "codex-cometix");
+    assert.match(foreign, /server = "other"/);
+    assert.equal(foreign.includes("codex-cometix"), false);
+  });
+
+  it("writes and removes a temp config without touching other env keys", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cometix-install-"));
+    const configPath = join(dir, "config.toml");
+    writeFileSync(configPath, stale);
+    try {
+      const installed = installStatusline({
+        configTomlPath: configPath,
+        bundlePath: join(dir, "index.mjs"),
+        nodePath: "C:/tools/node.exe",
+      });
+      assert.equal(installed.configPath, configPath);
+      const written = readFileSync(configPath, "utf8");
+      assert.match(written, /CODEX_MCP_PROTOCOL_VERSION = "2026-07-28"/);
+      assert.match(written, /KEEP_ME = "yes"/);
+      assert.equal(written.includes("oauth"), false);
+      const removed = uninstallStatusline({ configTomlPath: configPath });
+      assert.equal(removed.changed, true);
+      const after = readFileSync(configPath, "utf8");
+      assert.equal(after.includes("[mcp_servers.codex-cometix]"), false);
+      assert.match(after, /\[mcp_servers\.other\]/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("src residue", () => {
+  it("has no legacy protocol, pricing table, whale, fake throughput, or layout hacks outside comments", () => {
+    const root = fileURLToPath(new URL("../src", import.meta.url));
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) walk(path);
+        else if (name.endsWith(".ts")) files.push(path);
+      }
+    };
+    walk(root);
+    assert.equal(files.length >= 15, true);
+    const stripped = files.map((path) => readFileSync(path, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1")).join("\n");
+    for (const token of [
+      "2025-06-18",
+      "-32002",
+      "65536",
+      "\u00A0",
+      "\\u00A0",
+      "whale",
+      "BUILTIN_PRICING",
+      "animationTick",
+      "outputTps",
+    ]) {
+      assert.equal(stripped.includes(token), false, token);
+    }
+    assert.equal(/\binitialize\b/.test(stripped), false);
+    assert.equal(/\bping\b/.test(stripped), false);
+    assert.equal(/t\/s/.test(stripped), false);
+  });
 });

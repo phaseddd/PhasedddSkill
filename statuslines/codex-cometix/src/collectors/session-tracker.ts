@@ -14,7 +14,6 @@ interface ThreadMetrics {
   startedAt: number;
   turnStartedAt: number | null;
   lastSeenAt: number;
-  tick: number;
 }
 
 function clamp(value: number, max: number): number {
@@ -64,31 +63,33 @@ export function computePaceDeltaPct(
 function quotaWindows(snapshot: RateLimitSnapshot, nowMs: number): QuotaMetric[] {
   const metrics: QuotaMetric[] = [];
   for (const window of [snapshot?.primary_limit, snapshot?.secondary_limit]) {
-    if (!window || !Number.isFinite(window.used_percent)) continue;
+    if (!window) continue;
+    const usedPct = counter(window.used_percent);
+    if (usedPct === null) continue;
     const minutes = window.window_minutes;
     const label = minutes === 300 ? "5h" : minutes === 10080 ? "7d" : null;
     if (label === null || minutes === null || metrics.some((metric) => metric.label === label)) continue;
-    const usedPct = clamp(window.used_percent, 100);
-    const reset = counter(window.resets_at);
-    const resetText = reset === null ? null : formatResetTime(reset, nowMs) || null;
-    const resetsAt = resetText === null ? null : reset;
+    const resetsAt = counter(window.resets_at);
+    const expired = resetsAt !== null && resetsAt * 1000 <= nowMs;
+    const resetText = expired || resetsAt === null ? null : formatResetTime(resetsAt, nowMs) || null;
     const elapsedPct = computeElapsedPct(minutes, resetsAt, nowMs);
     metrics.push({
       label,
       usedPct,
-      remainingPct: 100 - usedPct,
+      remainingPct: Math.max(0, 100 - usedPct),
       elapsedPct,
+      expired,
       windowMinutes: minutes,
       resetsAt,
       resetText,
-      paceDeltaPct: paceDelta(usedPct, elapsedPct),
+      paceDeltaPct: expired ? null : paceDelta(usedPct, elapsedPct),
     });
   }
   if (metrics[0]?.label === "7d" && metrics.length === 2) metrics.reverse();
   return metrics;
 }
 
-function selectQuotas(snapshots: unknown, nowMs: number): QuotaMetric[] {
+export function computeQuotaMetrics(snapshots: unknown, nowMs = Date.now()): QuotaMetric[] {
   if (!Array.isArray(snapshots)) return [];
   let fallback: QuotaMetric[] = [];
   for (const snapshot of snapshots as RateLimitSnapshot[]) {
@@ -106,7 +107,6 @@ export class SessionTracker {
   private readonly ledger: CostLedger;
   private readonly modelsRegistry: LocalModelsRegistry;
   private readonly threads = new Map<string, ThreadMetrics>();
-  private noThreadTick = 0;
 
   constructor(options: { git?: GitCollector; ledger?: CostLedger; modelsRegistry?: LocalModelsRegistry } = {}) {
     this.git = options.git ?? new GitCollector();
@@ -132,8 +132,8 @@ export class SessionTracker {
     );
     const sessionUsd = nativeCost ?? estimateTokenCostUsd(usage, price);
     const estimated = sessionUsd !== null && nativeCost === null;
-    const today = sessionUsd === null ? this.ledger.getTodayTotal(nowMs)
-      : this.ledger.record(threadId, sessionUsd, estimated ? "estimated" : "native", nowMs);
+    if (sessionUsd !== null) this.ledger.record(threadId, sessionUsd, estimated ? "estimated" : "native", nowMs);
+    const today = this.ledger.getTodaySummary(nowMs);
     const context = thread?.usage?.context;
     const usedTokens = counter(context?.used_tokens);
     const windowSize = counter(context?.context_window_size) || counter(model?.contextWindow) || null;
@@ -164,13 +164,12 @@ export class SessionTracker {
         windowSize,
       },
       cache: { hitPct, cachedTokens, totalInputTokens },
-      quotas: selectQuotas(state.account?.rate_limits, nowMs),
-      cost: { sessionUsd, todayUsd: today > 0 ? today : null, estimated },
+      quotas: computeQuotaMetrics(state.account?.rate_limits, nowMs),
+      cost: { sessionUsd, todayUsd: today.cost > 0 ? today.cost : null, estimated, todayEstimated: today.estimated },
       timing: {
         turnElapsedSec: turnStartedAt === null ? null : Math.max(0, nowMs - turnStartedAt) / 1000,
         sessionElapsedSec: metrics ? Math.max(0, nowMs - metrics.startedAt) / 1000 : 0,
       },
-      animationTick: metrics ? ++metrics.tick : ++this.noThreadTick,
     };
   }
 
@@ -179,7 +178,7 @@ export class SessionTracker {
       if (nowMs - metrics.lastSeenAt >= THREAD_IDLE_MS) this.threads.delete(id);
     }
     if (!threadId) return undefined;
-    const metrics = this.threads.get(threadId) ?? { startedAt: nowMs, turnStartedAt: null, lastSeenAt: nowMs, tick: 0 };
+    const metrics = this.threads.get(threadId) ?? { startedAt: nowMs, turnStartedAt: null, lastSeenAt: nowMs };
     metrics.lastSeenAt = nowMs;
     this.threads.delete(threadId);
     this.threads.set(threadId, metrics);

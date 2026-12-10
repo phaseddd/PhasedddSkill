@@ -2,14 +2,12 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { ENTRYPOINTS } from "../protocol/types.js";
+import { ENTRYPOINTS, MCP_PROTOCOL_VERSION } from "../protocol/types.js";
 
 export interface InstallOptions {
   configTomlPath?: string;
   bundlePath: string;
   nodePath?: string;
-  removeLegacyPython?: boolean;
-  legacyPythonPath?: string;
 }
 
 interface Span { start: number; end: number }
@@ -22,9 +20,11 @@ interface Assignment extends Table {
 }
 interface Edit extends Span { text: string }
 
-const FEATURE = ["features", "tui_extensions_statusline"];
 const PROVIDER = ["tui", "status_line_provider"];
-const LEGACY_SERVER = "local-session-status";
+const HTTP_ONLY_FIELDS = [
+  "url", "bearer_token", "bearer_token_env_var", "http_headers", "env_http_headers",
+  "http_headers_helper", "http_headers_helper_env_vars", "oauth", "oauth_resource", "auth",
+];
 
 function isPrefix(prefix: string[], path: string[]): boolean {
   return prefix.length <= path.length && prefix.every((part, index) => part === path[index]);
@@ -318,26 +318,20 @@ export function updateCodexConfigToml(tomlContent: string, options: {
   toolName: string;
   nodePath: string;
   bundlePath: string;
-  removeLegacyServers?: string[];
 }): string {
-  let source = tomlContent;
-  for (const legacy of options.removeLegacyServers ?? []) {
-    if (legacy !== options.serverName) source = removePath(source, ["mcp_servers", legacy]);
-  }
-
-  source = setValue(source, FEATURE, "true");
+  let source = setValue(tomlContent, ["features", "mcp_2026_07_28"], "true");
+  source = setValue(source, ["features", "tui_extensions_statusline"], "true");
   const provider = closestAssignment(source, scanToml(source).entries, PROVIDER);
   if (!provider || !samePath(provider.path, PROVIDER)) source = removePath(source, PROVIDER);
   source = setValue(source, PROVIDER, `{ server = ${basicString(options.serverName)}, tool = ${basicString(options.toolName)} }`);
 
   const server = ["mcp_servers", options.serverName];
-  for (const key of ["url", "bearer_token_env_var", "http_headers", "env_http_headers", "enabled"]) {
+  for (const key of [...HTTP_ONLY_FIELDS, "enabled"]) {
     source = removePath(source, [...server, key]);
   }
-  // Omit CODEX_MCP_PROTOCOL_VERSION by default: Codex 0.173.0 auto-probes server/discover under
-  // default mcp_connection_sharing and falls back cleanly to legacy 2025-06-18 when disabled.
   source = setValue(source, [...server, "command"], pathString(options.nodePath));
-  return setValue(source, [...server, "args"], `[${pathString(options.bundlePath)}]`);
+  source = setValue(source, [...server, "args"], `[${pathString(options.bundlePath)}]`);
+  return setValue(source, [...server, "env", "CODEX_MCP_PROTOCOL_VERSION"], basicString(MCP_PROTOCOL_VERSION));
 }
 
 export function removeCodexConfigToml(tomlContent: string, serverName: string): string {
@@ -391,7 +385,7 @@ function resolveStableNodePath(explicit?: string): string {
   }
 }
 
-export function installStatusline(options: InstallOptions): { configPath: string; removedLegacyFile: boolean } {
+export function installStatusline(options: InstallOptions): { configPath: string } {
   const configPath = resolve(options.configTomlPath ?? join(codexDirectory(), "config.toml"));
   const current = readConfig(configPath);
   const next = updateCodexConfigToml(current, {
@@ -399,21 +393,10 @@ export function installStatusline(options: InstallOptions): { configPath: string
     toolName: ENTRYPOINTS.TOOL_NAME,
     nodePath: resolveStableNodePath(options.nodePath),
     bundlePath: resolve(options.bundlePath),
-    removeLegacyServers: options.removeLegacyPython ? [LEGACY_SERVER] : [],
   });
   if (next !== current) writeConfig(configPath, next);
 
-  let removedLegacyFile = false;
-  if (options.removeLegacyPython) {
-    const legacyPath = options.legacyPythonPath ?? join(codexDirectory(), "statuslines", "session-status.py");
-    try {
-      unlinkSync(legacyPath);
-      removedLegacyFile = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  return { configPath, removedLegacyFile };
+  return { configPath };
 }
 
 export function uninstallStatusline(options: { configTomlPath?: string } = {}): { configPath: string; changed: boolean } {

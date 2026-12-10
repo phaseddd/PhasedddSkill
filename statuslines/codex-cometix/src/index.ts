@@ -8,7 +8,14 @@ import { renderStatusline } from "./design/renderer.js";
 import { startMcpServer } from "./protocol/mcp-server.js";
 import { runPreview } from "./cli/preview.js";
 import { installStatusline, uninstallStatusline } from "./cli/installer.js";
-import type { ContextWidget, GlyphMode, PaletteId, PresetId, SkinId } from "./protocol/types.js";
+import type {
+  ContextWidget,
+  GlyphMode,
+  PaletteId,
+  PresetId,
+  QuotaBarStyle,
+  SkinId,
+} from "./protocol/types.js";
 
 function parseFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -19,23 +26,34 @@ function parseFlagValue(args: string[], flag: string): string | undefined {
   return prefixed ? prefixed.slice(flag.length + 1) : undefined;
 }
 
+function parsePositiveWidth(raw: string | undefined): number | undefined {
+  if (!raw || !/^\d+$/.test(raw.trim())) return undefined;
+  const n = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(n) && n >= 40 && n <= 300 ? n : undefined;
+}
+
 function printHelp(): void {
-  console.log(`codex-cometix v2 — CCometixLine-aligned Custom Statusline for Codex CLI (v0.173.0+)
+  console.log(`codex-cometix — agy-zh-pack & CCometixLine aligned Custom Statusline for Codex CLI (v0.174.0+ / v0.175.0)
 
 Usage:
-  codex-cometix                           Start stdio MCP statusline server (2026-07-28 + 2025-06-18)
-  codex-cometix preview [options]         Preview statusline directly in terminal
-    --preset <default|minimal>            Override layout preset (2-line default / 1-line minimal)
-    --skin <plain|pill|powerline|bracket> Override skin
-    --palette <name>                      Override palette (default: terminal)
-    --glyphs <nerd|unicode|ascii>         Override glyph tier
-    --context <bar|gauge|text>            Override context widget form
-    --egg-label <text> --egg-href <url>   Preview optional rightmost hyperlink slot
-    --all-skins                           Compare all 4 skins
-    --all-palettes                        Compare all 10 palettes
-    --width <cols>                        Simulate terminal width
-  codex-cometix install [--clean-legacy]  Configure $CODEX_HOME/config.toml automatically
-  codex-cometix uninstall                 Remove codex-cometix from $CODEX_HOME/config.toml
+  codex-cometix                             Start pure MCP 2026-07-28 stdio statusline server
+  codex-cometix preview [options]           Preview statusline directly in terminal (includes demo eggLink)
+    --preset <default|minimal>              Override layout preset (2-line default / 1-line minimal)
+    --skin <plain|pill|powerline|bracket>   Override skin (default: plain)
+    --palette <name>                        Override palette (default: cometix; 8 Dark + 8 Light + terminal)
+    --glyphs <nerd|unicode|ascii>           Override glyph tier (default: nerd)
+    --context <gauge|bar|text>              Override context widget (default: gauge)
+    --quota-bar <thin|pace|shapes|blocks|none> Override quota bar style (default: thin)
+    --egg-label <text> --egg-href <url>     Customize rightmost hyperlink slot (2-5 CJK chars + http(s) URL)
+    --no-egg                                Hide demo hyperlink slot in preview
+    --all                                   Full showcase: all 4 skins x all 17 dark/light palettes + bar styles
+    --all-skins                             Compare all 4 skins
+    --all-palettes                          Compare all 9 dark palettes (combine with --light for 8 light palettes)
+    --light                                 Show light palette set with --all-palettes
+    --card                                  Paint palette surface color as preview card background
+    --width <40..300>                       Simulate terminal width
+  codex-cometix install                     Configure $CODEX_HOME/config.toml (MCP 2026-07-28 + statusline)
+  codex-cometix uninstall                   Remove codex-cometix from $CODEX_HOME/config.toml
 `);
 }
 
@@ -49,13 +67,13 @@ async function main(): Promise<void> {
     const ledger = new CostLedger();
     const tracker = new SessionTracker({ git, ledger });
 
+    // tracker.dispose() already flushes ledger synchronously once.
     process.on("exit", () => {
       tracker.dispose();
-      ledger.flushSync();
     });
 
     startMcpServer({
-      serverVersion: "2.0.0",
+      serverVersion: "2.1.0",
       render: (state) => {
         const config = configLoader.get();
         const ctx = tracker.buildRenderContext(state, config);
@@ -73,8 +91,6 @@ async function main(): Promise<void> {
   if (cmd === "preview") {
     const configLoader = new ConfigLoader();
     const loaded = configLoader.get();
-    const widthRaw = parseFlagValue(args, "--width");
-    const width = widthRaw ? Number.parseInt(widthRaw, 10) : undefined;
 
     await runPreview(loaded ?? DEFAULT_CONFIG, {
       preset: parseFlagValue(args, "--preset") as PresetId | undefined,
@@ -82,11 +98,16 @@ async function main(): Promise<void> {
       palette: parseFlagValue(args, "--palette") as PaletteId | undefined,
       glyphs: parseFlagValue(args, "--glyphs") as GlyphMode | undefined,
       contextWidget: parseFlagValue(args, "--context") as ContextWidget | undefined,
+      quotaBar: parseFlagValue(args, "--quota-bar") as QuotaBarStyle | undefined,
       eggLabel: parseFlagValue(args, "--egg-label"),
       eggHref: parseFlagValue(args, "--egg-href"),
+      noEgg: args.includes("--no-egg"),
+      all: args.includes("--all"),
       allSkins: args.includes("--all-skins"),
       allPalettes: args.includes("--all-palettes"),
-      width: width && !Number.isNaN(width) ? width : undefined,
+      light: args.includes("--light"),
+      card: args.includes("--card"),
+      width: parsePositiveWidth(parseFlagValue(args, "--width")),
     });
     return;
   }
@@ -96,14 +117,8 @@ async function main(): Promise<void> {
     const bundlePath = currentFile.endsWith(".mjs")
       ? currentFile
       : path.resolve(path.dirname(currentFile), "../dist/index.mjs");
-    const result = installStatusline({
-      bundlePath,
-      removeLegacyPython: args.includes("--clean-legacy"),
-    });
-    console.log(`Installed codex-cometix (v2) -> ${result.configPath}`);
-    if (result.removedLegacyFile) {
-      console.log("Removed legacy session-status.py");
-    }
+    const result = installStatusline({ bundlePath });
+    console.log(`Installed codex-cometix (MCP 2026-07-28) -> ${result.configPath}`);
     console.log("Restart Codex CLI or run /statusline to activate Cometix · Statusline.");
     return;
   }

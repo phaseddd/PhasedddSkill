@@ -10,6 +10,10 @@ const execFileAsync = promisify(execFile);
 const MAX_CACHED_CWDS = 64;
 const IDLE_MS = 30 * 60 * 1000;
 const MAX_REFRESHES = 3;
+const REPOSITORY_ENV = new Set([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SUPER_PREFIX",
+]);
 let activeRefreshes = 0;
 const EMPTY_STATUS: GitStatus = {
   branch: "", detached: false, dirty: false, staged: false, untracked: false, ahead: 0, behind: 0,
@@ -96,7 +100,10 @@ export class GitCollector {
       const controller = new AbortController();
       entry.controller = controller;
       activeRefreshes += 1;
-      setImmediate(() => { void this.refresh(key, entry, controller.signal, nowMs); });
+      // Translate completion onto the caller's clock when nowMs is injected.
+      const startedAt = Date.now();
+      const clock = nowMs === undefined ? Date.now : () => nowMs + Math.max(0, Date.now() - startedAt);
+      setImmediate(() => { void this.refresh(key, entry, controller.signal, clock); });
     }
     return entry.snapshot;
   }
@@ -107,7 +114,11 @@ export class GitCollector {
     this.entries.clear();
   }
 
-  private async refresh(cwd: string, entry: CacheEntry, signal: AbortSignal, nowMs?: number): Promise<void> {
+  private async refresh(cwd: string, entry: CacheEntry, signal: AbortSignal, clock: () => number): Promise<void> {
+    const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C", LANGUAGE: "C" };
+    for (const key of Object.keys(env)) {
+      if (REPOSITORY_ENV.has(key.toUpperCase())) delete env[key];
+    }
     const run = async (...args: string[]): Promise<string> => {
       const { stdout } = await execFileAsync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], {
         cwd,
@@ -116,7 +127,7 @@ export class GitCollector {
         signal,
         encoding: "utf8",
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
+        env,
       });
       return stdout;
     };
@@ -131,21 +142,23 @@ export class GitCollector {
         return Boolean(gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir));
       }).catch(() => entry.snapshot?.worktree ?? false);
       if (signal.aborted) return;
+      const previous = entry.snapshot;
+      const sameBranch = previous?.isRepo && previous.branch === status.branch && previous.detached === status.detached;
       const changes = await this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status)
-        .catch(() => ({ added: entry.snapshot?.added ?? 0, deleted: entry.snapshot?.deleted ?? 0 }));
+        .catch(() => sameBranch ? { added: previous.added, deleted: previous.deleted } : { added: 0, deleted: 0 });
       if (!signal.aborted) {
-        entry.snapshot = { isRepo: true, ...status, ...changes, worktree, updatedAt: nowMs ?? Date.now() };
+        entry.snapshot = { isRepo: true, ...status, ...changes, worktree, updatedAt: clock() };
       }
     } catch (error) {
       const failure = error as NodeJS.ErrnoException & { stderr?: string };
       if (!signal.aborted && (!entry.snapshot || failure.code === "ENOENT"
         || failure.stderr?.includes("not a git repository"))) {
         entry.snapshot = {
-          isRepo: false, ...EMPTY_STATUS, added: 0, deleted: 0, worktree: false, updatedAt: nowMs ?? Date.now(),
+          isRepo: false, ...EMPTY_STATUS, added: 0, deleted: 0, worktree: false, updatedAt: clock(),
         };
       }
     } finally {
-      entry.expiresAt = (nowMs ?? Date.now()) + this.ttlMs;
+      entry.expiresAt = clock() + this.ttlMs;
       entry.controller = undefined;
       activeRefreshes -= 1;
     }

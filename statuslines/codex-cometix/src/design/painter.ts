@@ -1,21 +1,45 @@
 import type { Color, GlyphMode, SkinId, UiElement, UiTree } from "../protocol/types.js";
 import { getGlyphs, type GlyphSet } from "./glyphs.js";
-import { ensureReadable, mixColor, type Category, type Palette } from "./palettes.js";
+import {
+  apcaContrast,
+  calibrateContrast,
+  DARK_SHADER_BACKDROP,
+  ensureReadable,
+  isHexColor,
+  mixColor,
+  oklabDistance,
+  type Category,
+  type Palette,
+} from "./palettes.js";
 
 /**
- * Three-layer painting engine aligned to Haleclipse/CCometixLine:
- * Metric(Category, Severity, Piece[]) -> Painter(Palette, Skin, GlyphTier) -> UiTree
+ * Three-layer painting engine aligned to agy-zh-pack (main @ 43594d2d)
+ * and Haleclipse/CCometixLine (master @ 1749ff85) on native Codex 0.174/0.175 UiTree:
+ * - Metric(Category, Severity, Piece[]) -> Painter(Palette, Skin, GlyphTier) -> UiTree
+ * - Uses native `TextProps.preserveWhitespace: true` (ZERO `\u00A0` NBSP hacks).
+ * - Severity thresholds match agy-zh-pack: < 70% Normal (retains signature hue), 70-89% Warn, >= 90% Crit.
+ * - Dual-line Pace bar uses transparent track in plain skin (no opaque grey brick behind unused cells).
  */
 
 export type Severity = "normal" | "warn" | "crit";
 
-export type TextRole = "Icon" | "Text" | "Strong" | "Muted" | "Sep" | "Empty" | "Good" | "Bad";
+export type TextRole =
+  | "Icon"
+  | "Text"
+  | "Strong"
+  | "Muted"
+  | "Sep"
+  | "Empty"
+  | "Good"
+  | "Warn"
+  | "Bad";
 
 export interface TextPiece {
   role: TextRole;
   text: string;
   inset?: true;
   href?: string;
+  title?: string;
 }
 
 export interface FillPiece {
@@ -32,7 +56,12 @@ export interface PacePiece {
   elapsed: boolean;
 }
 
-export type Piece = TextPiece | FillPiece | PacePiece;
+export interface RawNodePiece {
+  role: "Node";
+  node: UiElement;
+}
+
+export type Piece = TextPiece | FillPiece | PacePiece | RawNodePiece;
 
 export interface Metric {
   category: Category;
@@ -52,25 +81,39 @@ interface PaintRun {
   bg?: Color;
   strong?: boolean;
   href?: string;
+  title?: string;
 }
 
-const NBSP = "\u00A0";
-
+/**
+ * agy-zh-pack severity thresholds:
+ * Normal (< 70%) keeps the metric's own signature palette hue instead of washing out at 50%.
+ */
 export function severityFromPct(usedPct: number): Severity {
-  if (usedPct >= 80) return "crit";
-  if (usedPct >= 50) return "warn";
+  if (usedPct >= 90) return "crit";
+  if (usedPct >= 70) return "warn";
   return "normal";
 }
 
-function preserveEdgeSpaces(text: string): string {
-  return text.replace(/^ +| +$/g, (spaces) => NBSP.repeat(spaces.length));
+function needsWhitespacePreserve(text: string): boolean {
+  return /^ | $|  |\t/.test(text);
 }
 
-function makeSpan(text: string, color: Color, strong = false): UiElement {
+function makeSpan(text: string, color?: Color, strong = false): UiElement {
+  const preserve = needsWhitespacePreserve(text);
+  const props: { color?: Color; weight?: "bold"; preserveWhitespace?: boolean } = {};
+  if (color) props.color = color;
+  if (strong) props.weight = "bold";
+  if (preserve) props.preserveWhitespace = true;
+  return Object.keys(props).length > 0
+    ? { type: "text", props, children: [text] }
+    : { type: "text", children: [text] };
+}
+
+function makeSpace(count = 1): UiElement {
   return {
     type: "text",
-    props: strong ? { color, weight: "bold" } : { color },
-    children: [preserveEdgeSpaces(text)],
+    props: { preserveWhitespace: true },
+    children: [" ".repeat(count)],
   };
 }
 
@@ -82,8 +125,12 @@ function makeSurface(background: Color, children: UiElement[]): UiElement {
   };
 }
 
+/**
+ * Pill & powerline caps require Nerd Font PUA glyphs (`\uE0B0` / `\uE0B4` / `\uE0B6`).
+ * Degrade to clean `[bracket]` whenever `glyphs !== "nerd"` so Unicode mode never emits PUA boxes.
+ */
 export function resolveEffectiveSkin(skin: SkinId, glyphs: GlyphMode): SkinId {
-  if (glyphs === "ascii" && (skin === "pill" || skin === "powerline")) {
+  if (glyphs !== "nerd" && (skin === "pill" || skin === "powerline")) {
     return "bracket";
   }
   return skin;
@@ -91,7 +138,7 @@ export function resolveEffectiveSkin(skin: SkinId, glyphs: GlyphMode): SkinId {
 
 /**
  * Renders one Metric's Pieces into minimal UiElements with adjacent identical style run-merging.
- * A dual-line Pace bar of any width (6..12 cells) compresses to at most 3 Pace pieces (~8-9 nodes).
+ * A dual-line Pace bar of any width compresses to at most 3 runs.
  */
 export function paintMetricPieces(
   item: Metric,
@@ -102,45 +149,163 @@ export function paintMetricPieces(
   const p = theme.palette;
   const baseColor = p.categories[item.category];
   const hue = item.severity === "normal" ? baseColor : p[item.severity];
-  const fg = ensureReadable(hue, segmentBg);
+  const isPowerlineFill = theme.skin === "powerline" && segmentBg !== undefined;
 
-  // Track and elapsed-time tones follow CCometixLine's inset & Pace formulas.
-  const track: Color = segmentBg ? (mixColor(segmentBg, fg, 0.22) ?? p.muted) : p.muted;
-  const elapsedTone: Color =
-    (segmentBg ? mixColor(segmentBg, fg, 0.5) : mixColor(p.muted, p.ink, 0.5)) ?? "white";
-  const quiet: Color = segmentBg ? ensureReadable(mixColor(segmentBg, p.ink, 0.5) ?? p.muted, segmentBg) : p.muted;
+  // In powerline skin, segmentBg IS the vibrant category fill and text uses `onFill` (`pl-ink`).
+  const fg = isPowerlineFill
+    ? ensureReadable(p.onFill, segmentBg, 55)
+    : ensureReadable(hue, segmentBg, 52);
+
+  // Perceptual APCA-calibrated visual hierarchy:
+  // Primary (fg >= 55 Lc) > Muted (~46-52 Lc) > Dot (~37-41 Lc) > Track/Divider (~29-34 Lc).
+  let track: Color;
+  let elapsedTone: Color;
+  let quiet: Color;
+  let dotColor: Color;
+
+  if (segmentBg && isHexColor(segmentBg) && isHexColor(fg)) {
+    const fgLc = Math.abs(apcaContrast(fg, segmentBg) ?? 65);
+    const mutedHi = Math.min(56, Math.max(46, fgLc - 9));
+    const mutedLo = Math.max(42, mutedHi - 6);
+    const mutedSeed = mixColor(segmentBg, isPowerlineFill ? fg : p.ink, 0.72) ?? fg;
+    quiet = calibrateContrast(mutedSeed, segmentBg, fg, segmentBg, mutedLo, mutedHi);
+    dotColor = calibrateContrast(
+      mixColor(segmentBg, quiet, 0.78) ?? quiet,
+      segmentBg,
+      fg,
+      segmentBg,
+      Math.max(32, mutedLo - 8),
+      Math.max(38, mutedHi - 10),
+    );
+    track = calibrateContrast(
+      mixColor(segmentBg, fg, 0.42) ?? fg,
+      segmentBg,
+      fg,
+      segmentBg,
+      28,
+      34,
+    );
+    const elapsedLo = Math.min(40, Math.max(35, fgLc - 20));
+    const elapsedHi = Math.min(46, Math.max(41, fgLc - 12));
+    elapsedTone = calibrateContrast(
+      mixColor(segmentBg, fg, 0.60) ?? fg,
+      segmentBg,
+      fg,
+      segmentBg,
+      elapsedLo,
+      elapsedHi,
+    );
+  } else if (segmentBg) {
+    // Non-hex semantic ANSI palette inside a filled skin
+    track = p.muted;
+    elapsedTone = p.muted;
+    quiet = fg;
+    dotColor = fg;
+  } else if (!p.light && isHexColor(p.ink) && isHexColor(p.surface)) {
+    // Transparent dark terminal (including dark emerald shader backdrop):
+    // strictly preserve primary > quiet > dot > track hierarchy without inverting or disappearing.
+    const fgLc = Math.abs(apcaContrast(fg, DARK_SHADER_BACKDROP) ?? 62);
+    const mutedHi = Math.min(52, Math.max(44, fgLc - 8));
+    const mutedLo = Math.max(42, mutedHi - 4);
+    quiet = calibrateContrast(p.muted, DARK_SHADER_BACKDROP, p.ink, p.surface, mutedLo, mutedHi);
+    dotColor = calibrateContrast(p.muted, DARK_SHADER_BACKDROP, p.ink, p.surface, 36, 40);
+    track = calibrateContrast(p.cellOff, DARK_SHADER_BACKDROP, p.ink, p.surface, 30, 35);
+    elapsedTone = calibrateContrast(p.muted, DARK_SHADER_BACKDROP, p.ink, p.surface, 40, 44);
+  } else {
+    // Light palette on light terminal or ANSI terminal semantic palette
+    track = p.cellOff;
+    elapsedTone = p.muted;
+    quiet = p.muted;
+    dotColor = p.muted;
+  }
 
   const roleColor: Record<TextRole, Color> = {
-    Icon: ensureReadable(baseColor, segmentBg),
+    Icon: isPowerlineFill ? fg : ensureReadable(hue, segmentBg, 52),
     Text: fg,
     Strong: fg,
-    Empty: quiet,
+    Empty: track,
     Muted: quiet,
-    Sep: segmentBg ? quiet : p.separator,
-    Good: ensureReadable(p.good, segmentBg),
-    Bad: ensureReadable(p.crit, segmentBg),
+    Sep: dotColor,
+    Good: isPowerlineFill ? fg : ensureReadable(p.good, segmentBg, 52),
+    Warn: isPowerlineFill ? fg : ensureReadable(p.warn, segmentBg, 52),
+    Bad: isPowerlineFill ? fg : ensureReadable(p.crit, segmentBg, 52),
   };
 
+  const elements: UiElement[] = [];
   const runs: PaintRun[] = [];
+
+  const flushRuns = () => {
+    for (const run of runs) {
+      if (!run.href && !run.bg && /^ +$/.test(run.text)) {
+        elements.push(makeSpace(run.text.length));
+        continue;
+      }
+      const span = makeSpan(run.text, run.fg, run.strong);
+      if (run.href) {
+        elements.push({
+          type: "link",
+          props: run.title ? { href: run.href, title: run.title } : { href: run.href },
+          children: [span],
+        });
+      } else {
+        elements.push(run.bg ? makeSurface(run.bg, [span]) : span);
+      }
+    }
+    runs.length = 0;
+  };
+
   for (const part of item.pieces) {
+    if (part.role === "Node") {
+      flushRuns();
+      elements.push(part.node);
+      continue;
+    }
+
     let run: PaintRun;
     if (part.role === "Pace") {
       if (part.cells <= 0) continue;
-      const bottom = part.elapsed ? elapsedTone : track;
       const isAscii = theme.glyphs === "ascii";
-      const top = isAscii
-        ? ensureReadable(part.used ? fg : p.ink, bottom)
-        : part.used
-          ? fg
-          : track;
-      const ch = isAscii ? (part.used ? "=" : "-") : glyphSet.paceCell;
-      run = { text: ch.repeat(part.cells), fg: top, bg: bottom };
+      if (isAscii) {
+        const ch = part.used ? glyphSet.paceUpper : part.elapsed ? glyphSet.paceLower : glyphSet.paceEmpty;
+        run = {
+          text: ch.repeat(part.cells),
+          fg: part.used ? fg : part.elapsed ? elapsedTone : track,
+          bg: segmentBg,
+        };
+      } else if (part.used && part.elapsed) {
+        // Dual-line active: top half = used accent, bottom half = subtle elapsed tone.
+        run = {
+          text: glyphSet.paceUpper.repeat(part.cells),
+          fg,
+          bg: elapsedTone,
+        };
+      } else if (part.used) {
+        // Ahead of elapsed: crisp top half only, transparent bottom (inherits terminal/segment bg).
+        run = {
+          text: glyphSet.paceUpper.repeat(part.cells),
+          fg,
+        };
+      } else if (part.elapsed) {
+        // Behind elapsed: crisp bottom half only, transparent top.
+        run = {
+          text: glyphSet.paceLower.repeat(part.cells),
+          fg: elapsedTone,
+        };
+      } else {
+        // Unfilled track: sleek hairline `─` in subtle `cellOff`, zero opaque background brick!
+        run = {
+          text: glyphSet.paceEmpty.repeat(part.cells),
+          fg: track,
+        };
+      }
     } else {
       if (!part.text) continue;
       const insetBg = part.inset && segmentBg ? track : undefined;
       const resolvedFg =
         part.role === "Fill"
-          ? ensureReadable(part.severity === "normal" ? baseColor : p[part.severity], insetBg ?? segmentBg)
+          ? isPowerlineFill
+            ? fg
+            : ensureReadable(part.severity === "normal" ? baseColor : p[part.severity], insetBg ?? segmentBg, 52)
           : roleColor[part.role];
       run = {
         text: part.text,
@@ -148,6 +313,7 @@ export function paintMetricPieces(
         bg: insetBg,
         strong: part.role === "Strong",
         href: part.role === "Fill" ? undefined : part.href,
+        title: part.role === "Fill" ? undefined : part.title,
       };
     }
 
@@ -157,7 +323,8 @@ export function paintMetricPieces(
       prev.fg === run.fg &&
       prev.bg === run.bg &&
       prev.strong === run.strong &&
-      prev.href === run.href
+      prev.href === run.href &&
+      prev.title === run.title
     ) {
       prev.text += run.text;
     } else {
@@ -165,29 +332,87 @@ export function paintMetricPieces(
     }
   }
 
-  return runs.map((run) => {
-    if (!run.href && !run.bg && /^ +$/.test(run.text)) {
-      return NBSP.repeat(run.text.length);
-    }
-    const span = makeSpan(run.text, run.fg, run.strong);
-    if (run.href) {
-      return { type: "link", props: { href: run.href }, children: [span] };
-    }
-    return run.bg ? makeSurface(run.bg, [span]) : span;
-  });
+  flushRuns();
+  return elements;
 }
 
-function segmentBgFor(item: Metric, theme: PaintTheme): Color | undefined {
-  if (item.category === "custom") return undefined;
+function segmentBgFor(item: Metric, theme: PaintTheme, previousBg?: Color): Color | undefined {
+  if (item.category === "custom" || item.category === "system") return undefined;
   if (theme.skin !== "pill" && theme.skin !== "powerline") return undefined;
   const p = theme.palette;
   const accent = item.severity === "normal" ? p.categories[item.category] : p[item.severity];
-  return mixColor(p.surface, accent, p.light ? 0.16 : 0.22) ?? "black";
+  // Powerline uses true solid vibrant category color + APCA-verified `onFill` (`pl-ink`) text,
+  // with automatic subtle tone stepping whenever adjacent blocks fall within ΔE_OK < 0.068.
+  if (theme.skin === "powerline") {
+    return separatePowerlineBg(accent, previousBg, p);
+  }
+  // Pill uses soft tinted backdrop + bright colored text.
+  if (isHexColor(p.surface) && isHexColor(accent)) {
+    return mixColor(p.surface, accent, p.light ? 0.16 : 0.24) ?? p.surface;
+  }
+  return "surface";
 }
 
 /**
- * Paints a horizontal group of metrics (left or right side of a row) as a single compact row(gap: 0).
- * Using row(gap: 0) avoids nesting row nodes inside text nodes and keeps preferred width exact.
+ * Prevents adjacent Powerline blocks (e.g., 5h -> 7d, cost -> today, Rosé Pine dir -> git)
+ * from visually fusing and swallowing the `` arrow by applying the smallest perceptible
+ * tone step (ΔE_OK >= 0.072) that preserves strong `onFill` legibility.
+ */
+function separatePowerlineBg(bg: Color, previousBg: Color | undefined, p: Palette): Color {
+  if (!previousBg || !isHexColor(bg) || !isHexColor(previousBg)) return bg;
+  const dist = oklabDistance(previousBg, bg);
+  if (dist === null || dist >= 0.068) return bg;
+
+  const directions: Color[] = p.light
+    ? [p.surface, p.ink]
+    : [p.surface, p.ink];
+  let bestFallback: Color = bg;
+  let bestFallbackDist = dist;
+
+  for (const t of [0.16, 0.22, 0.28, 0.34]) {
+    for (const toward of directions) {
+      if (!isHexColor(toward)) continue;
+      const cand = mixColor(bg, toward, t);
+      if (!cand) continue;
+      const d = oklabDistance(previousBg, cand) ?? 0;
+      const onFillLc = Math.abs(apcaContrast(p.onFill, cand) ?? 0);
+      if (d >= 0.072 && onFillLc >= 52) {
+        return cand;
+      }
+      if (d > bestFallbackDist && Math.abs(apcaContrast(ensureReadable(p.onFill, cand, 52), cand) ?? 0) >= 52) {
+        bestFallback = cand;
+        bestFallbackDist = d;
+      }
+    }
+  }
+  return bestFallback;
+}
+
+function isPowerlineTooClose(a: Color, b: Color): boolean {
+  if (a === b) return true;
+  if (isHexColor(a) && isHexColor(b)) {
+    return (oklabDistance(a, b) ?? 1) < 0.055;
+  }
+  return false;
+}
+
+function powerlineThinEdge(glyph: string, bg: Color, p: Palette): UiElement {
+  const ink = ensureReadable(p.onFill, bg, 55);
+  const subtleEdge = isHexColor(bg) && isHexColor(ink)
+    ? calibrateContrast(mixColor(bg, ink, 0.6) ?? ink, bg, ink, bg, 38, 46)
+    : ink;
+  return makeSurface(bg, [makeSpan(glyph, subtleEdge)]);
+}
+
+function plainSeparatorColor(p: Palette): Color {
+  if (!p.light && isHexColor(p.separator) && isHexColor(p.ink) && isHexColor(p.surface)) {
+    return calibrateContrast(p.separator, DARK_SHADER_BACKDROP, p.ink, p.surface, 31, 36);
+  }
+  return p.separator;
+}
+
+/**
+ * Paints a horizontal group of metrics as a compact `row(gap: 0)` using native `preserveWhitespace`.
  */
 export function paintGroup(
   items: readonly Metric[],
@@ -201,19 +426,21 @@ export function paintGroup(
   const children: UiElement[] = [];
 
   if (skin === "powerline" && side === "right") {
-    // Right-hand powerline points left (E0B2) into each colored segment, ending clean at the right edge.
     let previousBg: Color | undefined;
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
-      const bg = segmentBgFor(item, theme);
+      const bg = segmentBgFor(item, theme, previousBg);
       const content = paintMetricPieces(item, theme, glyphs, bg);
       if (bg) {
-        const cap = makeSpan(glyphs.powerlineLeft, bg);
-        children.push(previousBg ? makeSurface(previousBg, [cap]) : cap);
-        children.push(makeSurface(bg, [NBSP, ...content, NBSP]));
+        if (previousBg && isPowerlineTooClose(previousBg, bg)) {
+          children.push(powerlineThinEdge(glyphs.powerlineLeftThin, bg, p));
+        } else {
+          const cap = makeSpan(glyphs.powerlineLeft, bg);
+          children.push(previousBg ? makeSurface(previousBg, [cap]) : cap);
+        }
+        children.push(makeSurface(bg, [makeSpace(1), ...content, makeSpace(1)]));
       } else {
-        // Only add a spacer if the previous item did not already end with a padded colored block.
-        if (i > 0 && !previousBg) children.push(NBSP);
+        if (i > 0 && !previousBg) children.push(makeSpace(1));
         children.push(...content);
       }
       previousBg = bg;
@@ -224,36 +451,40 @@ export function paintGroup(
   let previousBg: Color | undefined;
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
-    const bg = segmentBgFor(item, theme);
+    const bg = segmentBgFor(item, theme, previousBg);
+    const isNativeNode = item.pieces.length === 1 && item.pieces[0]?.role === "Node";
     const isCustom = item.category === "custom";
 
     if (skin === "powerline" && previousBg) {
-      const edge = makeSpan(glyphs.powerlineRight, previousBg);
-      children.push(bg ? makeSurface(bg, [edge]) : edge);
+      if (bg && isPowerlineTooClose(previousBg, bg)) {
+        children.push(powerlineThinEdge(glyphs.powerlineRightThin, bg, p));
+      } else {
+        const edge = makeSpan(glyphs.powerlineRight, previousBg);
+        children.push(bg ? makeSurface(bg, [edge]) : edge);
+      }
     }
 
     if (i > 0 && !(skin === "powerline" && previousBg && bg)) {
       if (skin === "plain") {
-        children.push(makeSpan(compact ? glyphs.sep : ` ${glyphs.sep} `, p.separator));
+        children.push(makeSpan(` ${glyphs.sep} `, plainSeparatorColor(p)));
       } else {
-        children.push(NBSP);
+        children.push(makeSpace(1));
       }
     }
 
     const content = paintMetricPieces(item, theme, glyphs, bg);
     if (!bg) {
-      if (!isCustom && skin === "bracket") {
-        children.push(makeSpan("[", p.separator), ...content, makeSpan("]", p.separator));
+      if (!isCustom && !isNativeNode && skin === "bracket") {
+        children.push(makeSpan("[", plainSeparatorColor(p)), ...content, makeSpan("]", plainSeparatorColor(p)));
       } else {
         children.push(...content);
       }
     } else if (skin === "pill") {
       children.push(makeSpan(glyphs.pillLeft, bg));
-      children.push(makeSurface(bg, [NBSP, ...content, NBSP]));
+      children.push(makeSurface(bg, [makeSpace(1), ...content, makeSpace(1)]));
       children.push(makeSpan(glyphs.pillRight, bg));
     } else {
-      // Left-hand powerline
-      children.push(makeSurface(bg, [NBSP, ...content, NBSP]));
+      children.push(makeSurface(bg, [makeSpace(1), ...content, makeSpace(1)]));
     }
 
     previousBg = skin === "powerline" ? bg : undefined;

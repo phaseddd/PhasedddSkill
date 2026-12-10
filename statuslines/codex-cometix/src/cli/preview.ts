@@ -1,267 +1,265 @@
 import {
   inspectUiTree,
-  type Color,
+  normalizeEggLink,
+  type ContextWidget,
+  type EggLinkConfig,
+  type GlyphMode,
   type PaletteId,
+  type PresetId,
+  type QuotaBarStyle,
+  type QuotaMetric,
   type RenderContext,
-  type RenderVariant,
   type SkinId,
+  type StatuslineState,
   type UserConfig,
 } from "../protocol/types.js";
+import { computeQuotaMetrics } from "../collectors/session-tracker.js";
+import { DARK_PALETTE_IDS, getPalette, LIGHT_PALETTE_IDS } from "../design/palettes.js";
 import { renderStatusline } from "../design/renderer.js";
-import { WHALE_DANCE_FRAMES, WHALE_IDLE_FRAMES } from "../design/whale.js";
 import { renderUiTreeToAnsi } from "./ansi.js";
 
-const PALETTE_CANVAS_BG: Record<PaletteId, Color | null> = {
-  "gruvbox-light": "#FBF1C7",
-  "gruvbox-dark": "#282828",
-  "catppuccin-latte": "#EFF1F5",
-  "catppuccin-mocha": "#1E1E2E",
-  "tokyo-night": "#1A1B26",
-  "rose-pine": "#191724",
-  nord: "#2E3440",
-  terminal: null,
-};
-
 export interface PreviewOptions {
-  variant: RenderVariant;
+  preset?: PresetId;
   skin?: SkinId;
   palette?: PaletteId;
+  glyphs?: GlyphMode;
+  contextWidget?: ContextWidget;
+  quotaBar?: QuotaBarStyle;
+  eggLabel?: string;
+  eggHref?: string;
+  noEgg?: boolean;
+  all?: boolean;
   allSkins?: boolean;
   allPalettes?: boolean;
-  animate?: boolean;
-  frames?: boolean;
+  light?: boolean;
+  card?: boolean;
   width?: number;
 }
 
-export function createSampleContext(
-  baseConfig: UserConfig,
-  overrides: Partial<{
-    variant: RenderVariant;
-    state: "ready" | "working" | "thinking" | "waiting";
-    usedPct: number;
-    tick: number;
-  }> = {},
-): RenderContext {
-  const nowMs = Date.now();
-  const stateKind = overrides.state ?? "working";
-  const usedPct = overrides.usedPct ?? 38;
-  const usedTokens = Math.round((usedPct / 100) * 200_000);
+const ALL_SKINS: readonly SkinId[] = ["plain", "pill", "powerline", "bracket"];
 
+const DEMO_EGG_LINK: EggLinkConfig = {
+  label: "摸大肥鱼",
+  href: "http://127.0.0.1:49152/dance",
+};
+
+function sampleState(nowSec: number): StatuslineState {
+  const primaryResetsAt = nowSec + 11_700; // ~3h15m left in 5h window (35% elapsed)
+  const secondaryResetsAt = nowSec + 338_400; // ~3.9d left in 7d window (~44% elapsed)
   return {
-    state: {
-      account: {
-        rate_limits: [
-          {
-            limit_id: "codex",
-            limit_name: "Codex",
-            primary_limit: { used_percent: 32, window_minutes: 300, resets_at: Math.floor(nowMs / 1000) + 7200 },
-            secondary_limit: { used_percent: 64, window_minutes: 10080, resets_at: Math.floor(nowMs / 1000) + 172800 },
-          },
-        ],
+    app: { cli_version: "0.175.0", display_mode: "standard" },
+    config: { statusline_items: [] },
+    account: {
+      rate_limits: [
+        {
+          limit_id: "codex",
+          limit_name: null,
+          primary_limit: { used_percent: 38, window_minutes: 300, resets_at: primaryResetsAt },
+          secondary_limit: { used_percent: 41, window_minutes: 10080, resets_at: secondaryResetsAt },
+        },
+      ],
+    },
+    thread: {
+      id: "preview-codex-cometix",
+      name: "codex-cometix preview",
+      agent: { state: "working" },
+      model: {
+        id: "gpt-6.2-sol",
+        display_name: "GPT-6.2-Sol",
+        provider: "openai",
+        reasoning_level: "xhigh",
       },
-      app: { cli_version: "0.172.0", display_mode: "standard" },
-      thread: {
-        id: "preview-thread-01",
-        name: "Codex Statusline Studio",
-        agent: { state: stateKind },
-        model: {
-          display_name: "GPT-6.2-Sol",
-          id: "gpt-6.2-sol",
-          provider: "custom",
-          reasoning_level: "max",
+      workspace: { cwd: "D:/PhasedddSkill" },
+      approval: { policy: "on-request", reviewer: "user" },
+      permissions: {
+        display_name: "default",
+        type: "managed",
+        file_system: { type: "restricted" },
+        network: "restricted",
+      },
+      usage: {
+        context: {
+          context_window_size: 512_000,
+          used_tokens: 311_000,
+          used_percentage: 61,
         },
-        workspace: { cwd: "/workspace/codex-cometix" },
-        usage: {
-          context: {
-            context_window_size: 200_000,
-            used_tokens: usedTokens,
-            used_percentage: usedPct,
-          },
-          total: {
-            total_input_tokens: 120_000,
-            cache_read_input_tokens: 112_800,
-            cache_write_input_tokens: 2_400,
-            other_input_tokens: 4_800,
-            output_tokens: 6_400,
-          },
-          cost: { total_cost_usd: 0.42 },
+        total: {
+          total_input_tokens: 311_000,
+          cache_read_input_tokens: 304_780,
+          cache_write_input_tokens: 0,
+          other_input_tokens: 6_220,
+          output_tokens: 14_200,
         },
+        cost: { total_cost_usd: 4.49 },
       },
     },
-    config: baseConfig,
-    variant: overrides.variant ?? "standard",
+  };
+}
+
+function buildSampleContext(config: UserConfig, nowMs: number): RenderContext {
+  const nowSec = Math.floor(nowMs / 1000);
+  const state = sampleState(nowSec);
+  const quotas: QuotaMetric[] = computeQuotaMetrics(state.account?.rate_limits, nowMs);
+
+  return {
+    state,
+    config,
     nowMs,
     git: {
       isRepo: true,
-      branch: "feat/cometix-whale",
+      branch: "refactor/cometix-v2",
       detached: false,
       dirty: true,
-      staged: true,
-      untracked: false,
+      staged: false,
+      untracked: true,
       ahead: 2,
       behind: 0,
       added: 148,
-      deleted: 23,
-      worktree: false,
+      deleted: 39,
+      worktree: true,
       updatedAt: nowMs,
     },
     context: {
-      usedPct,
-      remainingPct: 100 - usedPct,
-      usedTokens,
-      windowSize: 200_000,
-      sparklineSamples: [18_000, 26_000, 39_000, 48_000, 58_000, 66_000, usedTokens],
-      deltaTokens: 10_000,
+      usedPct: 61,
+      remainingPct: 39,
+      usedTokens: 311_000,
+      windowSize: 512_000,
     },
     cache: {
-      hitPct: 94,
-      cachedTokens: 112_800,
-      totalInputTokens: 120_000,
+      hitPct: 98,
+      cachedTokens: 304_780,
+      totalInputTokens: 311_000,
     },
-    quotas: [
-      {
-        label: "5h",
-        usedPct: 32,
-        remainingPct: 68,
-        windowMinutes: 300,
-        resetsAt: Math.floor(nowMs / 1000) + 7200,
-        resetText: "16:44",
-        paceDeltaPct: -8,
-      },
-      {
-        label: "7d",
-        usedPct: 64,
-        remainingPct: 36,
-        windowMinutes: 10080,
-        resetsAt: Math.floor(nowMs / 1000) + 172800,
-        resetText: "Sat 16:08",
-        paceDeltaPct: 14,
-      },
-    ],
+    quotas,
     cost: {
-      sessionUsd: 0.42,
-      todayUsd: 1.85,
+      sessionUsd: 4.49,
+      todayUsd: 12.8,
       estimated: false,
+      todayEstimated: false,
     },
     timing: {
-      turnElapsedSec: stateKind === "working" || stateKind === "thinking" ? 14 : null,
-      sessionElapsedSec: 492,
-      outputTps: stateKind === "working" ? 86 : null,
+      turnElapsedSec: 11,
+      sessionElapsedSec: 812,
     },
-    animationTick: overrides.tick ?? 0,
   };
 }
 
-function renderCard(title: string, ctx: RenderContext, width: number, paintCanvas = true): string {
+function resolvePreviewWidth(requested?: number): number {
+  if (typeof requested === "number" && Number.isSafeInteger(requested) && requested >= 40 && requested <= 300) {
+    return requested;
+  }
+  const cols = process.stdout.columns;
+  if (typeof cols === "number" && Number.isFinite(cols) && cols >= 40) {
+    return Math.min(140, cols);
+  }
+  return 124;
+}
+
+function resolvePreviewEggLink(
+  baseEgg: EggLinkConfig | null,
+  options: PreviewOptions,
+): EggLinkConfig | null {
+  if (options.noEgg) return null;
+  if (options.eggLabel !== undefined || options.eggHref !== undefined) {
+    const label = options.eggLabel ?? baseEgg?.label ?? DEMO_EGG_LINK.label;
+    const href = options.eggHref ?? baseEgg?.href ?? DEMO_EGG_LINK.href;
+    return normalizeEggLink({ label, href });
+  }
+  return baseEgg ?? DEMO_EGG_LINK;
+}
+
+function printCard(
+  title: string,
+  config: UserConfig,
+  width: number,
+  nowMs: number,
+  paintCardBg: boolean,
+): void {
+  const ctx = buildSampleContext(config, nowMs);
   const tree = renderStatusline(ctx);
   const stats = inspectUiTree(tree);
-  const badge = stats.valid
-    ? `${stats.nodes}/256 nodes · ${stats.jsonBytes}B`
-    : `INVALID: ${stats.reason}`;
-  const header = `\x1b[2m── ${title}  (${badge}) ──\x1b[0m`;
-  const canvasBg = paintCanvas ? PALETTE_CANVAS_BG[ctx.config.palette] : null;
-  const rendered = renderUiTreeToAnsi(tree, width, canvasBg);
-  return `${header}\n${rendered}\n`;
+  const palette = getPalette(config.palette);
+  // Default preview inherits terminal transparency (NO blinding white slab).
+  // Paint surface card only when explicitly requested via `--card` or when previewing a light palette card.
+  const bg = paintCardBg && palette.surface.startsWith("#") ? palette.surface : null;
+  const ansi = renderUiTreeToAnsi(tree, width, bg);
+
+  console.log(
+    `\x1b[1m${title}\x1b[0m  \x1b[2m[nodes ${stats.nodes}/256 · depth ${stats.maxDepth}/16 · ${stats.jsonBytes}B · valid=${stats.valid}]\x1b[0m`,
+  );
+  console.log(ansi);
+  console.log();
 }
 
-export async function runPreview(baseConfig: UserConfig, opts: PreviewOptions): Promise<void> {
-  const width = opts.width ?? Math.min(116, Math.max(76, (process.stdout.columns ?? 110) - 2));
-  const cfg: UserConfig = {
+export async function runPreview(baseConfig: UserConfig, options: PreviewOptions = {}): Promise<void> {
+  const nowMs = Date.now();
+  const width = resolvePreviewWidth(options.width);
+  const eggLink = resolvePreviewEggLink(baseConfig.eggLink, options);
+
+  const merged: UserConfig = {
     ...baseConfig,
-    skin: opts.skin ?? baseConfig.skin,
-    palette: opts.palette ?? baseConfig.palette,
+    preset: options.preset ?? baseConfig.preset,
+    skin: options.skin ?? baseConfig.skin,
+    palette: options.palette ?? baseConfig.palette,
+    glyphs: options.glyphs ?? baseConfig.glyphs,
+    contextWidget: options.contextWidget ?? baseConfig.contextWidget,
+    quotaBar: options.quotaBar ?? baseConfig.quotaBar,
+    eggLink,
   };
 
-  if (opts.animate) {
-    // Live 1 FPS animation preview in terminal (idle 3s -> working 8-beat dance loop!)
-    const totalBeats = 12;
-    process.stdout.write("\x1b[?25l");
-    try {
-      for (let step = 0; step < totalBeats; step++) {
-        const isDance = step >= 3;
-        const tick = isDance ? step - 3 : step;
-        const frameName = isDance
-          ? WHALE_DANCE_FRAMES[tick % WHALE_DANCE_FRAMES.length]!.name
-          : WHALE_IDLE_FRAMES[tick % WHALE_IDLE_FRAMES.length]!.name;
-        const ctx = createSampleContext(cfg, {
-          variant: "whale",
-          state: isDance ? "working" : "ready",
-          usedPct: isDance ? 42 + tick * 4 : 38,
-          tick,
-        });
-        if (step > 0) {
-          process.stdout.write("\x1b[4A\x1b[J");
-        }
-        process.stdout.write(
-          renderCard(
-            `LIVE 1FPS [${isDance ? "WORKING · 《落泪》热舞" : "IDLE · 摸鱼吐泡泡"}] ${frameName}`,
-            ctx,
-            width,
-          ),
-        );
-        await new Promise((r) => setTimeout(r, 900));
+  console.log(`\n\x1b[1mcodex-cometix preview\x1b[0m  (Codex 0.175.0 native UiTree · width=${width})\n`);
+
+  if (options.all) {
+    console.log(
+      `\x1b[1;36m=== Celestial Model Icons & Quota Bar Comparison ===\x1b[0m\n` +
+        `  Sol(太阳): \u{f0599}  Luna(月亮): \u{f0594}  Terra(地球): \u{f01e7}  Astra(星辰): \u{f0674}  Default: ✦  Cash: \u{f0114} $4.49\n`,
+    );
+    printCard("quotaBar=thin · palette=cometix · skin=plain", { ...merged, palette: "cometix", skin: "plain", quotaBar: "thin" }, width, nowMs, Boolean(options.card));
+    printCard("quotaBar=pace · palette=cometix · skin=plain", { ...merged, palette: "cometix", skin: "plain", quotaBar: "pace" }, width, nowMs, Boolean(options.card));
+
+    for (const skin of ALL_SKINS) {
+      console.log(`\x1b[1;35m=== SKIN: ${skin} · Dark Palettes (${DARK_PALETTE_IDS.length}) ===\x1b[0m\n`);
+      for (const palette of DARK_PALETTE_IDS) {
+        printCard(`palette=${palette} · skin=${skin}`, { ...merged, palette, skin }, width, nowMs, Boolean(options.card));
       }
-    } finally {
-      process.stdout.write("\x1b[?25h");
+      console.log(`\x1b[1;33m=== SKIN: ${skin} · Light Palettes (${LIGHT_PALETTE_IDS.length}) ===\x1b[0m\n`);
+      for (const palette of LIGHT_PALETTE_IDS) {
+        printCard(`palette=${palette} · skin=${skin}`, { ...merged, palette, skin }, width, nowMs, true);
+      }
     }
     return;
   }
 
-  if (opts.frames) {
-    console.log(renderCard("WHALE IDLE · 摸鱼吐泡泡", createSampleContext(cfg, { variant: "whale", state: "ready", tick: 0 }), width));
-    for (let i = 0; i < WHALE_DANCE_FRAMES.length; i++) {
-      console.log(
-        renderCard(
-          `WHALE BEAT ${i + 1}/8 · ${WHALE_DANCE_FRAMES[i]!.name}`,
-          createSampleContext(cfg, { variant: "whale", state: "working", usedPct: 35 + i * 7, tick: i }),
-          width,
-        ),
+  if (options.allSkins) {
+    const palette = getPalette(merged.palette);
+    const paintCard = Boolean(options.card || palette.light);
+    for (const skin of ALL_SKINS) {
+      printCard(
+        `skin=${skin} · palette=${merged.palette} · quotaBar=${merged.quotaBar}`,
+        { ...merged, skin },
+        width,
+        nowMs,
+        paintCard,
       );
     }
     return;
   }
 
-  if (opts.allSkins) {
-    const skins: SkinId[] = ["editorial", "pill", "plain"];
-    for (const skin of skins) {
-      console.log(
-        renderCard(
-          `skin=${skin} · palette=${cfg.palette} · ${opts.variant}`,
-          createSampleContext({ ...cfg, skin }, { variant: opts.variant, state: "working", tick: 0 }),
-          width,
-        ),
-      );
+  if (options.allPalettes) {
+    const list = options.light ? LIGHT_PALETTE_IDS : DARK_PALETTE_IDS;
+    const paintCard = Boolean(options.card || options.light);
+    for (const palette of list) {
+      printCard(`palette=${palette} · skin=${merged.skin}`, { ...merged, palette }, width, nowMs, paintCard);
     }
     return;
   }
 
-  if (opts.allPalettes) {
-    const palettes: PaletteId[] = [
-      "gruvbox-light",
-      "gruvbox-dark",
-      "catppuccin-latte",
-      "catppuccin-mocha",
-      "tokyo-night",
-      "rose-pine",
-      "nord",
-      "terminal",
-    ];
-    for (const palette of palettes) {
-      console.log(
-        renderCard(
-          `palette=${palette} · skin=${cfg.skin}`,
-          createSampleContext({ ...cfg, palette }, { variant: opts.variant, state: "working", tick: 1 }),
-          width,
-        ),
-      );
-    }
-    return;
-  }
-
-  // Default gallery: show Standard (ready & working) + DS Fat Fish (idle & dancing)
-  console.log(renderCard(`Standard · skin=${cfg.skin} · palette=${cfg.palette} (ready)`, createSampleContext(cfg, { variant: "standard", state: "ready", usedPct: 24, tick: 0 }), width));
-  console.log(renderCard(`Standard · skin=${cfg.skin} · palette=${cfg.palette} (working · high ctx)`, createSampleContext(cfg, { variant: "standard", state: "working", usedPct: 78, tick: 2 }), width));
-  console.log(renderCard(`DS Fat Fish · Idle 摸鱼吐泡泡`, createSampleContext(cfg, { variant: "whale", state: "ready", usedPct: 24, tick: 0 }), width));
-  console.log(renderCard(`DS Fat Fish · Working 《落泪》Beat 1 (我真的特别爱你)`, createSampleContext(cfg, { variant: "whale", state: "working", usedPct: 52, tick: 0 }), width));
-  console.log(renderCard(`DS Fat Fish · Working 《落泪》Beat 4 (为什么你在流泪)`, createSampleContext(cfg, { variant: "whale", state: "working", usedPct: 68, tick: 3 }), width));
+  const palette = getPalette(merged.palette);
+  printCard(
+    `palette=${merged.palette} · skin=${merged.skin} · ctx=${merged.contextWidget} · quotaBar=${merged.quotaBar}`,
+    merged,
+    width,
+    nowMs,
+    Boolean(options.card || palette.light),
+  );
 }

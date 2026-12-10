@@ -1,465 +1,523 @@
 import type { Color, PaletteId } from "../protocol/types.js";
 
-/**
- * Semantic color palette for all 3 skins (editorial, pill, plain).
- * Every palette is hand-tuned as a cohesive light or dark visual system.
- */
+export type Category =
+  | "identity"
+  | "workspace"
+  | "vcs"
+  | "context"
+  | "quota"
+  | "cost"
+  | "today"
+  | "cache"
+  | "timing"
+  | "run"
+  | "system"
+  | "custom";
+
 export interface Palette {
   id: PaletteId;
-  mode: "light" | "dark" | "adaptive";
-  /** Anchor focal badge for Model + Reasoning Effort (editorial & pill) */
-  badgeModelBg: Color | null;
-  badgeModelFg: Color;
-  badgeEffortFg: Color;
-  /** Subtle surface for pill skin modules */
-  pillBg: Color | null;
-  pillBgAlt: Color | null;
-  /** Run-state semantic chips */
-  stateReadyBg: Color | null;
-  stateReadyFg: Color;
-  stateWorkBg: Color | null;
-  stateWorkFg: Color;
-  stateThinkBg: Color | null;
-  stateThinkFg: Color;
-  stateWaitBg: Color | null;
-  stateWaitFg: Color;
-  /** Workspace & Git */
-  dir: Color;
-  gitBranch: Color;
-  gitClean: Color;
-  gitDirty: Color;
-  gitAheadBehind: Color;
-  gitAdd: Color;
-  gitDel: Color;
-  /** Gauges & telemetry */
-  ctxOk: Color;
-  ctxWarn: Color;
-  ctxCrit: Color;
-  barTrack: Color;
-  sparkline: Color;
-  cache: Color;
-  quota5h: Color;
-  quota7d: Color;
-  paceFast: Color;
-  paceSlow: Color;
-  paceEven: Color;
-  /** Cost & Timing */
-  cost: Color;
-  costToday: Color;
-  timing: Color;
-  tps: Color;
-  /** Structural typography */
-  sep: Color;
+  label: string;
+  light: boolean;
+  good: Color;
+  warn: Color;
+  crit: Color;
+  accent: Color;
   muted: Color;
-  text: Color;
-  /** DS Fat Fish pixel-art palette tuned for contrast against light vs dark canvas */
-  whale: {
-    body: Color;
-    bodyDeep: Color;
-    highlight: Color;
-    belly: Color;
-    outline: Color;
-    eye: Color;
-    blush: Color;
-    tear: Color;
-    heart: Color;
-    sparkle: Color;
-    bubble: Color;
-    note: Color;
+  separator: Color;
+  cellOff: Color;
+  ink: Color;
+  surface: Color;
+  onFill: Color;
+  categories: Record<Category, Color>;
+}
+
+/**
+ * Helper matching agy-zh-pack PAL_VARS verbatim order:
+ * [0:model, 1:context, 2:cache, 3:timing, 4:tokens, 5:quota, 6:warn, 7:crit, 8:run,
+ *  9:muted, 10:agent, 11:cost, 12:argon, 13:sep, 14:cellOff, 15:text, 16:bg, 17:plInk]
+ */
+function fromAgyVars(
+  id: PaletteId,
+  label: string,
+  light: boolean,
+  v: readonly [
+    Color, Color, Color, Color, Color, Color, Color, Color, Color,
+    Color, Color, Color, Color, Color, Color, Color, Color, Color,
+  ],
+  overrides?: { workspace?: Color; vcs?: Color; today?: Color },
+): Palette {
+  return {
+    id,
+    label,
+    light,
+    good: v[8],
+    warn: v[6],
+    crit: v[7],
+    accent: v[12],
+    muted: v[9],
+    separator: v[13],
+    cellOff: v[14],
+    ink: v[15],
+    surface: v[16],
+    onFill: v[17],
+    categories: {
+      identity: v[0],
+      workspace: overrides?.workspace ?? v[4],
+      vcs: overrides?.vcs ?? v[12],
+      context: v[1],
+      cache: v[2],
+      timing: v[3],
+      quota: v[5],
+      cost: v[11],
+      today: overrides?.today ?? v[11],
+      run: v[8],
+      system: v[9],
+      custom: v[12],
+    },
   };
 }
 
-const WHALE_LIGHT = {
-  body: "#3B5BDB",
-  bodyDeep: "#2B44B8",
-  highlight: "#748FFC",
-  belly: "#F1F5FF",
-  outline: "#1B2559",
-  eye: "#111827",
-  blush: "#F06595",
-  tear: "#0CA6E9",
-  heart: "#E03131",
-  sparkle: "#D97706",
-  bubble: "#228BE6",
-  note: "#AE3EC9",
-} as const;
-
-const WHALE_DARK = {
-  body: "#4D6BFE",
-  bodyDeep: "#3651D9",
-  highlight: "#8CA2FF",
-  belly: "#EDF2FF",
-  outline: "#18224D",
-  eye: "#0F172A",
-  blush: "#FF7AA2",
-  tear: "#38BDF8",
-  heart: "#FB7185",
-  sparkle: "#FBBF24",
-  bubble: "#7DD3FC",
-  note: "#E879F9",
-} as const;
-
+/**
+ * Exact 8 Dark + 8 Light curated palettes derived from ncdeng/agy-zh-pack (main @ 43594d2d)
+ * plus Haleclipse/CCometixLine (master @ 1749ff85) ANSI-semantic `terminal` palette.
+ *
+ * The 8 dark hex palettes preserve each theme's original hue character while normalizing
+ * low-contrast / green-shader-clashing / neon-glare slots so every foreground meets
+ * APCA |Lc| >= 54 on dark emerald shader hotspots (#193d2d), <= 92 on pure dark (#0b0e14),
+ * and |Lc| >= 55 for Powerline `onFill` text.
+ */
 export const PALETTES: Record<PaletteId, Palette> = {
-  /**
-   * Default — hand-crafted for warm parchment / Gruvbox Light (#fbf1c7) terminals.
-   * Inspired by Swiss editorial typography + tactile studio instrumentation.
-   */
-  "gruvbox-light": {
-    id: "gruvbox-light",
-    mode: "light",
-    badgeModelBg: "#3C3836",
-    badgeModelFg: "#FBF1C7",
-    badgeEffortFg: "#FABD2F",
-    pillBg: "#EBDBB2",
-    pillBgAlt: "#E4D3A8",
-    stateReadyBg: "#E3E8C8",
-    stateReadyFg: "#427B58",
-    stateWorkBg: "#F6DFB8",
-    stateWorkFg: "#AF3A03",
-    stateThinkBg: "#EAD8E2",
-    stateThinkFg: "#8F3F71",
-    stateWaitBg: "#F3E2B3",
-    stateWaitFg: "#B57614",
-    dir: "#B57614",
-    gitBranch: "#8F3F71",
-    gitClean: "#427B58",
-    gitDirty: "#AF3A03",
-    gitAheadBehind: "#076678",
-    gitAdd: "#79740E",
-    gitDel: "#9D0006",
-    ctxOk: "#076678",
-    ctxWarn: "#B57614",
-    ctxCrit: "#9D0006",
-    barTrack: "#D5C4A1",
-    sparkline: "#427B58",
-    cache: "#427B58",
-    quota5h: "#076678",
-    quota7d: "#8F3F71",
-    paceFast: "#AF3A03",
-    paceSlow: "#427B58",
-    paceEven: "#7C6F64",
-    cost: "#79740E",
-    costToday: "#9D5B10",
-    timing: "#665C54",
-    tps: "#076678",
-    sep: "#BDAE93",
-    muted: "#7C6F64",
-    text: "#3C3836",
-    whale: WHALE_LIGHT,
-  },
+  // 1. Cometix (default)
+  cometix: fromAgyVars(
+    "cometix",
+    "Cometix",
+    false,
+    [
+      "#b4befe", "#cba6f7", "#89dceb", "#f2cdcd", "#94e2d5", "#fab387",
+      "#f9e2af", "#fd94b1", "#a6e3a1", "#7f849c", "#f9e2af", "#fd94b1",
+      "#89b4fa", "#585b70", "#45475a", "#cdd6f4", "#1e1e2e", "#1e1e2e",
+    ],
+    { vcs: "#74c7ec", today: "#f5c2e7" },
+  ),
+  "cometix-light": fromAgyVars(
+    "cometix-light",
+    "Cometix Light",
+    true,
+    [
+      "#5c64d6", "#8839ef", "#1b8fbf", "#c4566a", "#158a90", "#e0620d",
+      "#c9800f", "#d20f39", "#40a02b", "#8c8fa1", "#df8e1d", "#d20f39",
+      "#1e66f5", "#c9c6bc", "#e6e2d8", "#4c4f69", "#fffefb", "#ffffff",
+    ],
+    { today: "#c03d8e" },
+  ),
 
-  "gruvbox-dark": {
-    id: "gruvbox-dark",
-    mode: "dark",
-    badgeModelBg: "#458588",
-    badgeModelFg: "#FBF1C7",
-    badgeEffortFg: "#FABD2F",
-    pillBg: "#3C3836",
-    pillBgAlt: "#504945",
-    stateReadyBg: "#343D2C",
-    stateReadyFg: "#B8BB26",
-    stateWorkBg: "#4D3422",
-    stateWorkFg: "#FE8019",
-    stateThinkBg: "#44303B",
-    stateThinkFg: "#D3869B",
-    stateWaitBg: "#4B3D24",
-    stateWaitFg: "#FABD2F",
-    dir: "#FABD2F",
-    gitBranch: "#D3869B",
-    gitClean: "#B8BB26",
-    gitDirty: "#FE8019",
-    gitAheadBehind: "#83A598",
-    gitAdd: "#B8BB26",
-    gitDel: "#FB4934",
-    ctxOk: "#83A598",
-    ctxWarn: "#FABD2F",
-    ctxCrit: "#FB4934",
-    barTrack: "#504945",
-    sparkline: "#8EC07C",
-    cache: "#8EC07C",
-    quota5h: "#83A598",
-    quota7d: "#D3869B",
-    paceFast: "#FE8019",
-    paceSlow: "#8EC07C",
-    paceEven: "#A89984",
-    cost: "#B8BB26",
-    costToday: "#FABD2F",
-    timing: "#BDAE93",
-    tps: "#83A598",
-    sep: "#665C54",
-    muted: "#A89984",
-    text: "#EBDBB2",
-    whale: WHALE_DARK,
-  },
+  // 2. Catppuccin (Mocha / Latte)
+  "catppuccin-mocha": fromAgyVars(
+    "catppuccin-mocha",
+    "Catppuccin Mocha",
+    false,
+    [
+      "#b4befe", "#cba6f7", "#89dceb", "#eba0ac", "#94e2d5", "#fab387",
+      "#f9e2af", "#fd94b1", "#a6e3a1", "#7f849c", "#f9e2af", "#f5c2e7",
+      "#89b4fa", "#585b70", "#45475a", "#cdd6f4", "#1e1e2e", "#1e1e2e",
+    ],
+    { vcs: "#74c7ec" },
+  ),
+  "catppuccin-latte": fromAgyVars(
+    "catppuccin-latte",
+    "Catppuccin Latte",
+    true,
+    [
+      "#7287fd", "#8839ef", "#04a5e5", "#e64553", "#179299", "#fe640b",
+      "#df8e1d", "#d20f39", "#40a02b", "#8c8fa1", "#df8e1d", "#ea76cb",
+      "#1e66f5", "#bcc0cc", "#ccd0da", "#4c4f69", "#eff1f5", "#ffffff",
+    ],
+    { vcs: "#209fb5" },
+  ),
 
-  "catppuccin-latte": {
-    id: "catppuccin-latte",
-    mode: "light",
-    badgeModelBg: "#1E66F5",
-    badgeModelFg: "#EFF1F5",
-    badgeEffortFg: "#F9E2AF",
-    pillBg: "#E6E9EF",
-    pillBgAlt: "#DCE0E8",
-    stateReadyBg: "#DCEEE0",
-    stateReadyFg: "#40A02B",
-    stateWorkBg: "#FCE5D8",
-    stateWorkFg: "#FE640B",
-    stateThinkBg: "#ECE0F8",
-    stateThinkFg: "#8839EF",
-    stateWaitBg: "#F9ECD6",
-    stateWaitFg: "#DF8E1D",
-    dir: "#DF8E1D",
-    gitBranch: "#8839EF",
-    gitClean: "#40A02B",
-    gitDirty: "#FE640B",
-    gitAheadBehind: "#04A5E5",
-    gitAdd: "#40A02B",
-    gitDel: "#D20F39",
-    ctxOk: "#179299",
-    ctxWarn: "#DF8E1D",
-    ctxCrit: "#D20F39",
-    barTrack: "#CCD0DA",
-    sparkline: "#179299",
-    cache: "#40A02B",
-    quota5h: "#1E66F5",
-    quota7d: "#8839EF",
-    paceFast: "#FE640B",
-    paceSlow: "#40A02B",
-    paceEven: "#7C7F93",
-    cost: "#179299",
-    costToday: "#DF8E1D",
-    timing: "#6C6F85",
-    tps: "#1E66F5",
-    sep: "#BCC0CC",
-    muted: "#7C7F93",
-    text: "#4C4F69",
-    whale: WHALE_LIGHT,
-  },
+  // 3. Tokyo Night (Night / Day)
+  "tokyo-night": fromAgyVars(
+    "tokyo-night",
+    "Tokyo Night",
+    false,
+    [
+      "#8eb3ff", "#c4a4ff", "#7dcfff", "#73daca", "#1abc9c", "#ff9e64",
+      "#e0af68", "#ff968f", "#a8d974", "#737aa2", "#e0af68", "#ff94a5",
+      "#2ac3de", "#3b4261", "#292e42", "#c0caf5", "#1a1b26", "#1a1b26",
+    ],
+    { workspace: "#a8d974", vcs: "#7dcfff" },
+  ),
+  "tokyo-night-day": fromAgyVars(
+    "tokyo-night-day",
+    "Tokyo Night Day",
+    true,
+    [
+      "#2e7de9", "#9854f1", "#007197", "#387068", "#118c74", "#b15c00",
+      "#8c6c3e", "#c64343", "#587539", "#848cb5", "#8c6c3e", "#f52a65",
+      "#188092", "#a8aecb", "#c4c8da", "#3760bf", "#e1e2e7", "#ffffff",
+    ],
+  ),
 
-  "catppuccin-mocha": {
-    id: "catppuccin-mocha",
-    mode: "dark",
-    badgeModelBg: "#313244",
-    badgeModelFg: "#89B4FA",
-    badgeEffortFg: "#F9E2AF",
-    pillBg: "#313244",
-    pillBgAlt: "#45475A",
-    stateReadyBg: "#263831",
-    stateReadyFg: "#A6E3A1",
-    stateWorkBg: "#3D2D27",
-    stateWorkFg: "#FAB387",
-    stateThinkBg: "#362B45",
-    stateThinkFg: "#CBA6F7",
-    stateWaitBg: "#3D3729",
-    stateWaitFg: "#F9E2AF",
-    dir: "#F9E2AF",
-    gitBranch: "#CBA6F7",
-    gitClean: "#A6E3A1",
-    gitDirty: "#FAB387",
-    gitAheadBehind: "#89DCEB",
-    gitAdd: "#A6E3A1",
-    gitDel: "#F38BA8",
-    ctxOk: "#94E2D5",
-    ctxWarn: "#F9E2AF",
-    ctxCrit: "#F38BA8",
-    barTrack: "#45475A",
-    sparkline: "#94E2D5",
-    cache: "#A6E3A1",
-    quota5h: "#89B4FA",
-    quota7d: "#CBA6F7",
-    paceFast: "#FAB387",
-    paceSlow: "#A6E3A1",
-    paceEven: "#9399B2",
-    cost: "#94E2D5",
-    costToday: "#F9E2AF",
-    timing: "#A6ADC8",
-    tps: "#89DCEB",
-    sep: "#585B70",
-    muted: "#9399B2",
-    text: "#CDD6F4",
-    whale: WHALE_DARK,
-  },
+  // 4. Rosé Pine (Main / Dawn)
+  "rose-pine": fromAgyVars(
+    "rose-pine",
+    "Rosé Pine",
+    false,
+    [
+      "#c4a7e7", "#ebbcba", "#9ccfd8", "#9ccfd8", "#9ccfd8", "#f6c177",
+      "#f6c177", "#ff93ae", "#9ccfd8", "#908caa", "#f6c177", "#ff93ae",
+      "#c4a7e7", "#6e6a86", "#524f67", "#e0def4", "#191724", "#191724",
+    ],
+    { vcs: "#9ccfd8" },
+  ),
+  "rose-pine-dawn": fromAgyVars(
+    "rose-pine-dawn",
+    "Rosé Pine Dawn",
+    true,
+    [
+      "#907aa9", "#d7827e", "#56949f", "#286983", "#56949f", "#ea9d34",
+      "#ea9d34", "#b4637a", "#286983", "#797593", "#ea9d34", "#b4637a",
+      "#286983", "#cecacd", "#dfdad9", "#575279", "#faf4ed", "#fffaf3",
+    ],
+  ),
 
-  "tokyo-night": {
-    id: "tokyo-night",
-    mode: "dark",
-    badgeModelBg: "#292E42",
-    badgeModelFg: "#7AA2F7",
-    badgeEffortFg: "#E0AF68",
-    pillBg: "#24283B",
-    pillBgAlt: "#2F3549",
-    stateReadyBg: "#223331",
-    stateReadyFg: "#9ECE6A",
-    stateWorkBg: "#3A2B24",
-    stateWorkFg: "#FF9E64",
-    stateThinkBg: "#2F2640",
-    stateThinkFg: "#BB9AF7",
-    stateWaitBg: "#383223",
-    stateWaitFg: "#E0AF68",
-    dir: "#E0AF68",
-    gitBranch: "#BB9AF7",
-    gitClean: "#9ECE6A",
-    gitDirty: "#FF9E64",
-    gitAheadBehind: "#7DCFFF",
-    gitAdd: "#9ECE6A",
-    gitDel: "#F7768E",
-    ctxOk: "#2AC3DE",
-    ctxWarn: "#E0AF68",
-    ctxCrit: "#F7768E",
-    barTrack: "#3B4261",
-    sparkline: "#73DACA",
-    cache: "#73DACA",
-    quota5h: "#7AA2F7",
-    quota7d: "#BB9AF7",
-    paceFast: "#FF9E64",
-    paceSlow: "#9ECE6A",
-    paceEven: "#787C99",
-    cost: "#73DACA",
-    costToday: "#E0AF68",
-    timing: "#9AA5CE",
-    tps: "#7DCFFF",
-    sep: "#414868",
-    muted: "#787C99",
-    text: "#C0CAF5",
-    whale: WHALE_DARK,
-  },
+  // 5. Gruvbox (Dark / Light)
+  "gruvbox-dark": fromAgyVars(
+    "gruvbox-dark",
+    "Gruvbox Dark",
+    false,
+    [
+      "#95bbb5", "#ec9db2", "#a5d892", "#fabd2f", "#a5d892", "#ff9a59",
+      "#fabd2f", "#ff9786", "#b8bb26", "#a89984", "#fabd2f", "#ff9786",
+      "#95bbb5", "#504945", "#3c3836", "#ebdbb2", "#282828", "#282828",
+    ],
+    { workspace: "#b8bb26", vcs: "#a5d892" },
+  ),
+  "gruvbox-light": fromAgyVars(
+    "gruvbox-light",
+    "Gruvbox Light",
+    true,
+    [
+      "#076678", "#8f3f71", "#427b58", "#b57614", "#427b58", "#af3a03",
+      "#b57614", "#9d0006", "#79740e", "#928374", "#b57614", "#9d0006",
+      "#076678", "#d5c4a1", "#ebdbb2", "#3c3836", "#fbf1c7", "#fbf1c7",
+    ],
+  ),
 
-  "rose-pine": {
-    id: "rose-pine",
-    mode: "dark",
-    badgeModelBg: "#26233A",
-    badgeModelFg: "#EBBCBA",
-    badgeEffortFg: "#F6C177",
-    pillBg: "#26233A",
-    pillBgAlt: "#312E47",
-    stateReadyBg: "#22323A",
-    stateReadyFg: "#9CCFD8",
-    stateWorkBg: "#3B2832",
-    stateWorkFg: "#EB6F92",
-    stateThinkBg: "#312840",
-    stateThinkFg: "#C4A7E7",
-    stateWaitBg: "#393129",
-    stateWaitFg: "#F6C177",
-    dir: "#F6C177",
-    gitBranch: "#C4A7E7",
-    gitClean: "#9CCFD8",
-    gitDirty: "#EBBCBA",
-    gitAheadBehind: "#31748F",
-    gitAdd: "#9CCFD8",
-    gitDel: "#EB6F92",
-    ctxOk: "#9CCFD8",
-    ctxWarn: "#F6C177",
-    ctxCrit: "#EB6F92",
-    barTrack: "#403D52",
-    sparkline: "#9CCFD8",
-    cache: "#9CCFD8",
-    quota5h: "#EBBCBA",
-    quota7d: "#C4A7E7",
-    paceFast: "#EB6F92",
-    paceSlow: "#9CCFD8",
-    paceEven: "#908CAA",
-    cost: "#F6C177",
-    costToday: "#EBBCBA",
-    timing: "#908CAA",
-    tps: "#9CCFD8",
-    sep: "#524F67",
-    muted: "#908CAA",
-    text: "#E0DEF4",
-    whale: WHALE_DARK,
-  },
+  // 6. Nord (Dark / Light)
+  nord: fromAgyVars(
+    "nord",
+    "Nord",
+    false,
+    [
+      "#96b7d8", "#cfa8c7", "#88c0d0", "#8fbcbb", "#8fbcbb", "#eca189",
+      "#ebcb8b", "#fb979e", "#b7d3a0", "#7b88a1", "#ebcb8b", "#fb979e",
+      "#88c0d0", "#4c566a", "#434c5e", "#d8dee9", "#2e3440", "#2e3440",
+    ],
+    { workspace: "#b7d3a0", vcs: "#88c0d0" },
+  ),
+  "nord-light": fromAgyVars(
+    "nord-light",
+    "Nord Light",
+    true,
+    [
+      "#5e81ac", "#997c97", "#648896", "#68868a", "#68868a", "#b87b69",
+      "#9f8f6d", "#bf616a", "#7a8e71", "#7b88a1", "#9f8f6d", "#b05c66",
+      "#5e81ac", "#d8dee9", "#e5e9f0", "#2e3440", "#eceff4", "#ffffff",
+    ],
+  ),
 
-  nord: {
-    id: "nord",
-    mode: "dark",
-    badgeModelBg: "#3B4252",
-    badgeModelFg: "#88C0D0",
-    badgeEffortFg: "#EBCB8B",
-    pillBg: "#3B4252",
-    pillBgAlt: "#434C5E",
-    stateReadyBg: "#33423D",
-    stateReadyFg: "#A3BE8C",
-    stateWorkBg: "#4A3A36",
-    stateWorkFg: "#D08770",
-    stateThinkBg: "#43394A",
-    stateThinkFg: "#B48EAD",
-    stateWaitBg: "#494336",
-    stateWaitFg: "#EBCB8B",
-    dir: "#EBCB8B",
-    gitBranch: "#B48EAD",
-    gitClean: "#A3BE8C",
-    gitDirty: "#D08770",
-    gitAheadBehind: "#81A1C1",
-    gitAdd: "#A3BE8C",
-    gitDel: "#BF616A",
-    ctxOk: "#88C0D0",
-    ctxWarn: "#EBCB8B",
-    ctxCrit: "#BF616A",
-    barTrack: "#4C566A",
-    sparkline: "#8FBCBB",
-    cache: "#A3BE8C",
-    quota5h: "#88C0D0",
-    quota7d: "#B48EAD",
-    paceFast: "#D08770",
-    paceSlow: "#A3BE8C",
-    paceEven: "#81A1C1",
-    cost: "#8FBCBB",
-    costToday: "#EBCB8B",
-    timing: "#D8DEE9",
-    tps: "#88C0D0",
-    sep: "#4C566A",
-    muted: "#9AA5B8",
-    text: "#ECEFF4",
-    whale: WHALE_DARK,
-  },
+  // 7. Dracula (Dracula / Alucard)
+  dracula: fromAgyVars(
+    "dracula",
+    "Dracula",
+    false,
+    [
+      "#c7a2ff", "#ff8ecd", "#8be9fd", "#c7a2ff", "#8be9fd", "#ffb86c",
+      "#e6ee81", "#ff968f", "#6de890", "#6272a4", "#e6ee81", "#e6ee81",
+      "#c7a2ff", "#44475a", "#44475a", "#f8f8f2", "#282a36", "#282a36",
+    ],
+    { workspace: "#6de890", vcs: "#8be9fd" },
+  ),
+  "dracula-light": fromAgyVars(
+    "dracula-light",
+    "Dracula Light",
+    true,
+    [
+      "#644ac9", "#a3144d", "#036a96", "#644ac9", "#036a96", "#a34d14",
+      "#846e15", "#cb3a2a", "#14710a", "#6c664b", "#846e15", "#846e15",
+      "#644ac9", "#cfcfde", "#ece7d2", "#1f1f1f", "#fffbeb", "#fffbeb",
+    ],
+  ),
 
-  /**
-   * Adaptive fallback using Codex native semantic theme colors.
-   */
+  // 8. Mono (Dark / Light — grayscale until warn/crit)
+  "mono-dark": fromAgyVars(
+    "mono-dark",
+    "Mono Dark",
+    false,
+    [
+      "#d4d6da", "#bfc2c7", "#b1b4ba", "#bfc2c7", "#b1b4ba", "#c9ccd1",
+      "#f9e2af", "#fd94b1", "#bfc2c7", "#7d8086", "#b1b4ba", "#d4d6da",
+      "#e6e8eb", "#4a4d53", "#3a3d42", "#d4d6da", "#1f2023", "#1f2023",
+    ],
+  ),
+  "mono-light": fromAgyVars(
+    "mono-light",
+    "Mono Light",
+    true,
+    [
+      "#3f4248", "#55585e", "#6b6e74", "#55585e", "#6b6e74", "#4a4d53",
+      "#b8790e", "#c4223b", "#55585e", "#8b8e94", "#6b6e74", "#3f4248",
+      "#2f3237", "#cfcfd2", "#e4e4e7", "#3f4248", "#ffffff", "#ffffff",
+    ],
+  ),
+
+  // 9. Terminal ANSI Semantic (CCometixLine classic fallback)
   terminal: {
     id: "terminal",
-    mode: "adaptive",
-    badgeModelBg: null,
-    badgeModelFg: "status-model",
-    badgeEffortFg: "accent",
-    pillBg: null,
-    pillBgAlt: null,
-    stateReadyBg: null,
-    stateReadyFg: "green",
-    stateWorkBg: null,
-    stateWorkFg: "yellow",
-    stateThinkBg: null,
-    stateThinkFg: "magenta",
-    stateWaitBg: null,
-    stateWaitFg: "cyan",
-    dir: "status-path",
-    gitBranch: "status-branch",
-    gitClean: "green",
-    gitDirty: "yellow",
-    gitAheadBehind: "cyan",
-    gitAdd: "green",
-    gitDel: "red",
-    ctxOk: "status-progress",
-    ctxWarn: "yellow",
-    ctxCrit: "red",
-    barTrack: "status-metadata",
-    sparkline: "cyan",
-    cache: "green",
-    quota5h: "status-limit",
-    quota7d: "magenta",
-    paceFast: "yellow",
-    paceSlow: "green",
-    paceEven: "status-metadata",
-    cost: "status-usage",
-    costToday: "yellow",
-    timing: "status-metadata",
-    tps: "cyan",
-    sep: "status-metadata",
+    label: "Terminal ANSI",
+    light: false,
+    good: "green",
+    warn: "yellow",
+    crit: "red",
+    accent: "accent",
     muted: "status-metadata",
-    text: "primary",
-    whale: WHALE_DARK,
+    separator: "status-metadata",
+    cellOff: "status-metadata",
+    ink: "primary",
+    surface: "surface",
+    onFill: "black",
+    categories: {
+      identity: "cyan",
+      workspace: "green",
+      vcs: "blue",
+      context: "magenta",
+      quota: "yellow",
+      cost: "red",
+      today: "yellow",
+      cache: "cyan",
+      timing: "magenta",
+      run: "green",
+      system: "status-metadata",
+      custom: "accent",
+    },
   },
 };
 
+export const DARK_PALETTE_IDS: readonly PaletteId[] = [
+  "cometix",
+  "catppuccin-mocha",
+  "tokyo-night",
+  "rose-pine",
+  "gruvbox-dark",
+  "nord",
+  "dracula",
+  "mono-dark",
+  "terminal",
+];
+
+export const LIGHT_PALETTE_IDS: readonly PaletteId[] = [
+  "cometix-light",
+  "catppuccin-latte",
+  "tokyo-night-day",
+  "rose-pine-dawn",
+  "gruvbox-light",
+  "nord-light",
+  "dracula-light",
+  "mono-light",
+];
+
+export const PALETTE_IDS: readonly PaletteId[] = [
+  ...DARK_PALETTE_IDS,
+  ...LIGHT_PALETTE_IDS,
+];
+
 export function getPalette(id: PaletteId): Palette {
-  return PALETTES[id] ?? PALETTES["gruvbox-dark"];
+  return PALETTES[id] ?? PALETTES.cometix;
+}
+
+// ---------------------------------------------------------------------------
+// RGB Blending, APCA (0.0.98G-4g), OKLab ΔE_OK & Perceptual Contrast Helpers
+// ---------------------------------------------------------------------------
+
+/** Typical dark emerald shader midtone used to calibrate transparent plain-skin hierarchy. */
+export const DARK_SHADER_BACKDROP: `#${string}` = "#0e221a";
+
+export function isHexColor(color: Color | null | undefined): color is `#${string}` {
+  return typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color);
+}
+
+function hexToRgb(color: `#${string}`): [number, number, number] {
+  return [
+    Number.parseInt(color.slice(1, 3), 16),
+    Number.parseInt(color.slice(3, 5), 16),
+    Number.parseInt(color.slice(5, 7), 16),
+  ];
+}
+
+export function mixColor(from: Color, to: Color, t: number): Color | undefined {
+  if (!isHexColor(from) || !isHexColor(to)) return undefined;
+  const a = hexToRgb(from);
+  const b = hexToRgb(to);
+  const clamped = Math.min(1, Math.max(0, t));
+  const out = a.map((v, i) => Math.round(v + (b[i]! - v) * clamped).toString(16).padStart(2, "0"));
+  return `#${out.join("")}` as Color;
+}
+
+function srgbToLinear(byte: number): number {
+  const c = byte / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(color: `#${string}`): number {
+  const [r, g, b] = hexToRgb(color).map(srgbToLinear);
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+/**
+ * APCA-W3 0.0.98G-4g perceptual lightness contrast (signed Lc in ~[-108, +106]).
+ * Positive = dark text on light bg; Negative = light text on dark bg.
+ */
+export function apcaContrast(fg: Color, bg: Color): number | null {
+  if (!isHexColor(fg) || !isHexColor(bg)) return null;
+  const apcaY = (c: `#${string}`): number => {
+    const [r, g, b] = hexToRgb(c);
+    const y = 0.2126729 * (r / 255) ** 2.4 + 0.7151522 * (g / 255) ** 2.4 + 0.072175 * (b / 255) ** 2.4;
+    return y < 0.022 ? y + (0.022 - y) ** 1.414 : y;
+  };
+  const yt = apcaY(fg);
+  const yb = apcaY(bg);
+  if (Math.abs(yb - yt) < 0.0005) return 0;
+  if (yb > yt) {
+    const sapc = (yb ** 0.56 - yt ** 0.57) * 1.14;
+    return sapc < 0.1 ? 0 : (sapc - 0.027) * 100;
+  }
+  const sapc = (yb ** 0.65 - yt ** 0.62) * 1.14;
+  return sapc > -0.1 ? 0 : (sapc + 0.027) * 100;
+}
+
+function hexToOklab(color: `#${string}`): [number, number, number] {
+  const [r, g, b] = hexToRgb(color).map(srgbToLinear) as [number, number, number];
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+}
+
+/** W3C CSS Color 4 OKLab Euclidean distance (ΔE_OK). */
+export function oklabDistance(a: Color, b: Color): number | null {
+  if (!isHexColor(a) || !isHexColor(b)) return null;
+  const [l1, a1, b1] = hexToOklab(a);
+  const [l2, a2, b2] = hexToOklab(b);
+  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+
+/**
+ * Calibrates a subtle hex color (muted label, dot, hairline rail, divider) against `backdrop`
+ * by blending from `seed` toward `high` (to lift) or `low` (to tame) until |APCA Lc| lands
+ * inside `[minLc, maxLc]`. Keeps perceptual hierarchy consistent across dark shaders and fills.
+ */
+export function calibrateContrast(
+  seed: Color,
+  backdrop: Color,
+  high: Color,
+  low: Color,
+  minLc: number,
+  maxLc: number,
+): Color {
+  if (!isHexColor(seed) || !isHexColor(backdrop)) return seed;
+  const cur = Math.abs(apcaContrast(seed, backdrop) ?? 0);
+  if (cur >= minLc && cur <= maxLc) return seed;
+
+  const target = (minLc + maxLc) / 2;
+  const toward = cur < minLc ? high : low;
+  if (!isHexColor(toward)) return seed;
+
+  let lo = 0;
+  let hi = 1;
+  let best: Color = seed;
+  let bestErr = Math.abs(cur - target);
+  for (let i = 0; i < 12; i++) {
+    const mid = (lo + hi) / 2;
+    const cand = mixColor(seed, toward, mid);
+    if (!cand) break;
+    const lc = Math.abs(apcaContrast(cand, backdrop) ?? 0);
+    const err = Math.abs(lc - target);
+    if (err < bestErr) {
+      bestErr = err;
+      best = cand;
+    }
+    if ((cur < minLc && lc < target) || (cur > maxLc && lc > target)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return best;
+}
+
+/**
+ * Lifts ultra-dark hex dividers / empty bar rails on dark palettes so they remain
+ * cleanly legible on transparent or shader-backed terminals.
+ */
+export function ensureSubtleVisible(color: Color, palette: Palette, minDarkLum = 0.16): Color {
+  if (palette.light || !isHexColor(color) || !isHexColor(palette.ink)) return color;
+  if (relativeLuminance(color) >= minDarkLum) return color;
+  for (let step = 1; step <= 8; step++) {
+    const candidate = mixColor(color, palette.ink, step / 10)!;
+    if (isHexColor(candidate) && relativeLuminance(candidate) >= minDarkLum) {
+      return candidate;
+    }
+  }
+  return palette.muted;
+}
+
+export function contrastRatio(fg: Color, bg: Color): number | null {
+  if (!isHexColor(fg) || !isHexColor(bg)) return null;
+  const l1 = relativeLuminance(fg) + 0.05;
+  const l2 = relativeLuminance(bg) + 0.05;
+  return l1 > l2 ? l1 / l2 : l2 / l1;
+}
+
+/**
+ * Ensures foreground `fg` meets both APCA |Lc| >= `minLc` (default 55) and WCAG AA (>= 4.5:1)
+ * readability on `bg` for hex palettes, choosing the polarity that actually achieves clarity.
+ */
+export function ensureReadable(fg: Color, bg?: Color, minLc = 55): Color {
+  if (!bg) return fg;
+  if (!isHexColor(fg) || !isHexColor(bg)) {
+    if (fg === bg) return bg === "black" || bg === "surface" ? "white" : "black";
+    return fg;
+  }
+  const ok = (cand: Color): boolean => {
+    const lc = Math.abs(apcaContrast(cand, bg) ?? 0);
+    const ratio = contrastRatio(cand, bg) ?? 0;
+    return lc >= minLc && ratio >= 4.5;
+  };
+  if (ok(fg)) return fg;
+
+  const darkLc = Math.abs(apcaContrast("#000000", bg) ?? 0);
+  const lightLc = Math.abs(apcaContrast("#ffffff", bg) ?? 0);
+  const darkWcag = contrastRatio("#000000", bg) ?? 0;
+  const lightWcag = contrastRatio("#ffffff", bg) ?? 0;
+  // Prefer polarity matching fg if it can satisfy both thresholds; otherwise pick stronger polarity.
+  const fgIsDark = relativeLuminance(fg) < relativeLuminance(bg);
+  let target: Color;
+  if (fgIsDark && darkLc >= minLc && darkWcag >= 4.5) {
+    target = "#000000";
+  } else if (!fgIsDark && lightLc >= minLc && lightWcag >= 4.5) {
+    target = "#ffffff";
+  } else {
+    target = darkLc >= lightLc ? "#000000" : "#ffffff";
+  }
+
+  for (let step = 1; step <= 12; step++) {
+    const candidate = mixColor(fg, target, step / 12)!;
+    if (ok(candidate)) return candidate;
+  }
+  return target;
 }

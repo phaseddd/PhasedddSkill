@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { GitSnapshot } from "../protocol/types.js";
 
@@ -7,6 +7,14 @@ type GitStatus = Pick<GitSnapshot, "branch" | "detached" | "dirty" | "staged" | 
 type ShortStat = { added: number; deleted: number };
 
 const execFileAsync = promisify(execFile);
+const MAX_CACHED_CWDS = 64;
+const IDLE_MS = 30 * 60 * 1000;
+const MAX_REFRESHES = 3;
+const REPOSITORY_ENV = new Set([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SUPER_PREFIX",
+]);
+let activeRefreshes = 0;
 const EMPTY_STATUS: GitStatus = {
   branch: "", detached: false, dirty: false, staged: false, untracked: false, ahead: 0, behind: 0,
 };
@@ -50,10 +58,22 @@ export function parseGitShortStat(stdout: string): ShortStat {
   };
 }
 
+export function deriveRepoName(commonDir: string): string | undefined {
+  const cleaned = commonDir.replace(/[\\/]+$/, "");
+  if (!cleaned) return undefined;
+  const leaf = basename(cleaned);
+  if (leaf.toLowerCase() === ".git") {
+    const parent = basename(dirname(cleaned));
+    return parent || undefined;
+  }
+  const stripped = leaf.replace(/\.git$/i, "");
+  return stripped || undefined;
+}
+
 interface CacheEntry {
   snapshot: GitSnapshot | null;
   expiresAt: number;
-  refreshing: boolean;
+  lastUsedAt: number;
   controller?: AbortController;
 }
 
@@ -69,19 +89,33 @@ export class GitCollector {
   }
 
   get(cwd: string | undefined, nowMs?: number): GitSnapshot | null {
-    if (!cwd || this.disposed) return null;
-    let entry = this.entries.get(cwd);
-    if (!entry) {
-      entry = { snapshot: null, expiresAt: -Infinity, refreshing: false };
-      this.entries.set(cwd, entry);
+    if (typeof cwd !== "string" || !cwd || this.disposed) return null;
+    const key = resolve(cwd);
+    const now = nowMs ?? Date.now();
+    for (const [path, item] of this.entries) {
+      if (!item.controller && now - item.lastUsedAt >= IDLE_MS) this.entries.delete(path);
+    }
+    const entry = this.entries.get(key) ?? { snapshot: null, expiresAt: -Infinity, lastUsedAt: now };
+    entry.lastUsedAt = now;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    if (this.entries.size > MAX_CACHED_CWDS) {
+      for (const [path, item] of this.entries) {
+        if (item.controller) continue;
+        this.entries.delete(path);
+        break;
+      }
     }
 
-    if (!entry.refreshing && (nowMs ?? Date.now()) >= entry.expiresAt) {
-      entry.refreshing = true;
-      const capturedEntry = entry;
-      setImmediate(() => {
-        if (!this.disposed) void this.refresh(cwd, capturedEntry, nowMs);
-      });
+    // Saturated keys retry on their next poll, without growing a queue.
+    if (!entry.controller && now >= entry.expiresAt && activeRefreshes < MAX_REFRESHES) {
+      const controller = new AbortController();
+      entry.controller = controller;
+      activeRefreshes += 1;
+      // Translate completion onto the caller's clock when nowMs is injected.
+      const startedAt = Date.now();
+      const clock = nowMs === undefined ? Date.now : () => nowMs + Math.max(0, Date.now() - startedAt);
+      setImmediate(() => { void this.refresh(key, entry, controller.signal, clock); });
     }
     return entry.snapshot;
   }
@@ -92,48 +126,68 @@ export class GitCollector {
     this.entries.clear();
   }
 
-  private async refresh(cwd: string, entry: CacheEntry, nowMs?: number): Promise<void> {
-    const controller = new AbortController();
-    entry.controller = controller;
+  private async refresh(cwd: string, entry: CacheEntry, signal: AbortSignal, clock: () => number): Promise<void> {
+    const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C", LANGUAGE: "C" };
+    for (const key of Object.keys(env)) {
+      if (REPOSITORY_ENV.has(key.toUpperCase())) delete env[key];
+    }
     const run = async (...args: string[]): Promise<string> => {
       const { stdout } = await execFileAsync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], {
         cwd,
         windowsHide: true,
         timeout: this.timeoutMs,
-        signal: controller.signal,
+        signal,
         encoding: "utf8",
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
+        env,
       });
       return stdout;
     };
 
     try {
+      if (signal.aborted) return;
       const stdout = await run("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z");
       const status = parseGitPorcelainV2(stdout);
-      const [worktree, changes] = await Promise.all([
-        run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
-          const [gitDir, commonDir] = paths.trimEnd().split(/\r?\n/);
-          return Boolean(gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir));
-        }).catch(() => entry.snapshot?.worktree ?? false),
-        this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status)
-          .catch(() => ({ added: entry.snapshot?.added ?? 0, deleted: entry.snapshot?.deleted ?? 0 })),
-      ]);
-      if (!controller.signal.aborted) {
-        entry.snapshot = { isRepo: true, ...status, ...changes, worktree, updatedAt: nowMs ?? Date.now() };
+      // A refresh owns one slot and runs at most one Git command at a time.
+      const repoInfo = await run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
+        const [gitDir, commonDir] = paths.trimEnd().split(/\r?\n/);
+        const resolvedGitDir = gitDir ? resolve(cwd, gitDir) : "";
+        const resolvedCommonDir = commonDir ? resolve(cwd, commonDir) : "";
+        return {
+          worktree: Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir),
+          repoName: resolvedCommonDir ? deriveRepoName(resolvedCommonDir) : undefined,
+        };
+      }).catch(() => ({
+        worktree: entry.snapshot?.worktree ?? false,
+        repoName: entry.snapshot?.repoName,
+      }));
+      if (signal.aborted) return;
+      const previous = entry.snapshot;
+      const sameBranch = previous?.isRepo && previous.branch === status.branch && previous.detached === status.detached;
+      const changes = await this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status)
+        .catch(() => sameBranch ? { added: previous.added, deleted: previous.deleted } : { added: 0, deleted: 0 });
+      if (!signal.aborted) {
+        entry.snapshot = {
+          isRepo: true,
+          ...status,
+          ...changes,
+          worktree: repoInfo.worktree,
+          repoName: repoInfo.repoName,
+          updatedAt: clock(),
+        };
       }
     } catch (error) {
       const failure = error as NodeJS.ErrnoException & { stderr?: string };
-      if (!controller.signal.aborted && (!entry.snapshot || failure.code === "ENOENT"
+      if (!signal.aborted && (!entry.snapshot || failure.code === "ENOENT"
         || failure.stderr?.includes("not a git repository"))) {
         entry.snapshot = {
-          isRepo: false, ...EMPTY_STATUS, added: 0, deleted: 0, worktree: false, updatedAt: nowMs ?? Date.now(),
+          isRepo: false, ...EMPTY_STATUS, added: 0, deleted: 0, worktree: false, updatedAt: clock(),
         };
       }
     } finally {
-      entry.expiresAt = (nowMs ?? Date.now()) + this.ttlMs;
+      entry.expiresAt = clock() + this.ttlMs;
       entry.controller = undefined;
-      entry.refreshing = false;
+      activeRefreshes -= 1;
     }
   }
 
@@ -146,10 +200,8 @@ export class GitCollector {
     const diff = ["diff", "--no-ext-diff", "--no-textconv", "--shortstat"];
     if (!unborn) return parseGitShortStat(await run(...diff, "HEAD", "--"));
 
-    const [staged, unstaged] = await Promise.all([
-      status.staged ? run(...diff, "--cached", "--").then(parseGitShortStat) : { added: 0, deleted: 0 },
-      status.dirty ? run(...diff, "--").then(parseGitShortStat) : { added: 0, deleted: 0 },
-    ]);
+    const staged = status.staged ? parseGitShortStat(await run(...diff, "--cached", "--")) : { added: 0, deleted: 0 };
+    const unstaged = status.dirty ? parseGitShortStat(await run(...diff, "--")) : { added: 0, deleted: 0 };
     return { added: staged.added + unstaged.added, deleted: staged.deleted + unstaged.deleted };
   }
 }

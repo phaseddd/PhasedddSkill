@@ -1,476 +1,624 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
-} from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { test } from "node:test";
-import type { TestContext } from "node:test";
-import type { RateLimitSnapshot, RunState, StatuslineState, TokenUsage } from "../src/protocol/types.js";
-import "./register-source.js";
+import { delimiter, join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { randomUUID } from "node:crypto";
+import { CostLedger, getLedgerPath, localDateKey } from "../src/collectors/ledger.js";
+import { GitCollector, parseGitPorcelainV2, parseGitShortStat } from "../src/collectors/git.js";
+import {
+  computeElapsedPct,
+  computePaceDeltaPct,
+  computeQuotaMetrics,
+  formatResetTime,
+  SessionTracker,
+} from "../src/collectors/session-tracker.js";
+import { LocalModelsRegistry } from "../src/config/models-cache.js";
+import { DEFAULT_CONFIG } from "../src/config/schema.js";
+import type { StatuslineState, UserConfig } from "../src/protocol/types.js";
 
-const { ConfigLoader, DEFAULT_CONFIG, getConfigPath, normalizeConfig } = await import("../src/config/schema.js");
-const { BUILTIN_PRICING, estimateTokenCostUsd, resolveModelPrice } = await import("../src/config/pricing.js");
-const { GitCollector, parseGitPorcelainV2, parseGitShortStat } = await import("../src/collectors/git.js");
-const { CostLedger, getLedgerPath, localDateKey } = await import("../src/collectors/ledger.js");
-const { SessionTracker, computePaceDeltaPct, formatResetTime } = await import("../src/collectors/session-tracker.js");
-const { installStatusline, removeCodexConfigToml, uninstallStatusline, updateCodexConfigToml } = await import("../src/cli/installer.js");
-const { ENTRYPOINTS } = await import("../src/protocol/types.js");
-
-function temporaryDirectory(t: TestContext): string {
-  const parent = realpathSync(tmpdir());
-  const directory = mkdtempSync(join(parent, "codex-cometix-test-"));
-  t.after(() => {
-    const target = realpathSync(directory);
-    assert.equal(dirname(target), parent);
-    rmSync(target, { recursive: true, force: true, maxRetries: 3 });
-  });
-  return directory;
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function overrideEnv(t: TestContext, key: string, value: string): void {
-  const previous = process.env[key];
-  process.env[key] = value;
-  t.after(() => {
-    if (previous === undefined) delete process.env[key];
-    else process.env[key] = previous;
-  });
-}
-
-async function waitFor<T>(probe: () => T | null | undefined): Promise<T> {
-  const deadline = performance.now() + 5000;
-  do {
-    const result = probe();
-    if (result !== null && result !== undefined) return result;
-    await delay(20);
-  } while (performance.now() < deadline);
-  throw new Error("Timed out waiting for the background collector");
-}
-
-const exampleUsage: TokenUsage = {
-  total_input_tokens: 1_000_000,
-  other_input_tokens: 300_000,
-  cache_write_input_tokens: 100_000,
-  cache_read_input_tokens: 600_000,
-  output_tokens: 200_000,
-};
-
-test("config normalizes fields independently and retains well-formed pricing overrides", () => {
-  const price = { inputPerMillion: 2, cachedInputPerMillion: 0, outputPerMillion: 3 };
-  assert.deepEqual(normalizeConfig({
-    skin: "pill", palette: "missing", glyphs: "ascii", percentMode: "remaining", barWidth: 11, quotaBarWidth: 0,
-    modules: { git: false, cache: "off", timer: false, bogus: true },
-    pricingOverrides: { " Custom ": price, bad: { ...price, outputPerMillion: -1 }, "": price, invalid: null },
-  }), {
+function config(patch: {
+  modules?: Partial<UserConfig["modules"]>;
+  pricingOverrides?: UserConfig["pricingOverrides"];
+} = {}): UserConfig {
+  return {
     ...DEFAULT_CONFIG,
-    skin: "pill", glyphs: "ascii", percentMode: "remaining", barWidth: 11,
-    modules: { ...DEFAULT_CONFIG.modules, git: false, timer: false },
-    pricingOverrides: { Custom: price },
-  });
-  assert.deepEqual(normalizeConfig({ barWidth: 2.5, modules: [] }), DEFAULT_CONFIG);
-  assert.equal(normalizeConfig(null), DEFAULT_CONFIG);
-  assert.equal(normalizeConfig([]), DEFAULT_CONFIG);
-});
-
-test("config loader caches by file version and recovers from missing, corrupt, or replaced files", (t) => {
-  const directory = temporaryDirectory(t);
-  const path = join(directory, "settings.json");
-  overrideEnv(t, "CODEX_COMETIX_CONFIG", path);
-  assert.equal(getConfigPath(), path);
-  const loader = new ConfigLoader();
-  assert.equal(loader.get(), DEFAULT_CONFIG);
-  writeFileSync(path, '\uFEFF{"skin":"pill"}');
-  const first = loader.get();
-  assert.equal(first.skin, "pill");
-  assert.equal(loader.get(), first);
-  writeFileSync(path, "invalid json");
-  assert.equal(loader.get(), DEFAULT_CONFIG);
-  assert.equal(loader.get(), DEFAULT_CONFIG);
-  writeFileSync(path, '{"skin":"plain","barWidth":9}');
-  assert.equal(loader.get().skin, "plain");
-  assert.equal(loader.get().barWidth, 9);
-  unlinkSync(path);
-  assert.equal(loader.get(), DEFAULT_CONFIG);
-});
-
-test("pricing chooses the longest case-insensitive alias and gives user overrides precedence", () => {
-  assert.equal(resolveModelPrice("OPENAI/GPT-5.4-MINI-2026-03-17", undefined), BUILTIN_PRICING["gpt-5.4-mini"]);
-  assert.equal(resolveModelPrice(undefined, "GPT-6.2 Sol (max)"), BUILTIN_PRICING["gpt-6.2-sol"]);
-  assert.equal(resolveModelPrice("custom", "Claude Opus 4.6"), BUILTIN_PRICING["claude-opus-4-6"]);
-  assert.equal(resolveModelPrice(undefined, "Claude 3.5 Sonnet"), BUILTIN_PRICING["claude-3-5-sonnet"]);
-  assert.equal(resolveModelPrice("gemini-2.5-flash-lite-preview", undefined), BUILTIN_PRICING["gemini-2.5-flash-lite"]);
-  assert.equal(resolveModelPrice("codex-mini-latest", undefined), BUILTIN_PRICING["codex-mini"]);
-  assert.equal(resolveModelPrice("deepseek-v4-pro", "DeepSeek V4 Pro"), BUILTIN_PRICING["deepseek-v4-pro"]);
-  assert.equal(resolveModelPrice("unrecognized", " "), null);
-
-  const broad = { inputPerMillion: 100, cachedInputPerMillion: 0, outputPerMillion: 10 };
-  const specific = { ...broad, inputPerMillion: 25 };
-  assert.equal(resolveModelPrice("gpt-5.4-mini", undefined, { "GPT-5": broad }), broad);
-  assert.equal(resolveModelPrice("gpt-5.4-mini", undefined, { "GPT-5": broad, "gPt-5.4": specific }), specific);
-  assert.equal(resolveModelPrice("unrecognized", undefined, { " ": broad }), null);
-});
-
-test("pricing charges cache writes at the input rate and charges cache reads separately", () => {
-  const price = { inputPerMillion: 1, cachedInputPerMillion: 0.5, outputPerMillion: 2 };
-  assert.ok(Math.abs(estimateTokenCostUsd(exampleUsage, price)! - 1.1) < 1e-12);
-  assert.equal(estimateTokenCostUsd(exampleUsage, null), null);
-  assert.equal(estimateTokenCostUsd(undefined, price), null);
-  assert.equal(estimateTokenCostUsd({ ...exampleUsage, other_input_tokens: -1, cache_read_input_tokens: 0,
-    cache_write_input_tokens: 0, output_tokens: NaN }, price), null);
-  assert.equal(estimateTokenCostUsd(exampleUsage, { inputPerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 }), 0);
-});
-
-test("Git porcelain parses ordinary changes, detached and unborn HEAD, conflicts, and NUL rename records", () => {
-  assert.deepEqual(parseGitPorcelainV2([
-    "# branch.oid 0123456789abcdef", "# branch.head feature/cache", "# branch.upstream origin/feature/cache", "# branch.ab +2 -5",
-    "1 .M N... 100644 100644 100644 a b changed.txt", "1 A. N... 000000 100644 100644 a b staged.txt", "? untracked.txt",
-    "! ignored.txt", "",
-  ].join("\r\n")), { branch: "feature/cache", detached: false, dirty: true, staged: true, untracked: true, ahead: 2, behind: 5 });
-  assert.deepEqual(parseGitPorcelainV2([
-    "# branch.oid 0123456789abcdef", "# branch.head (detached)", "2 R. N... 100644 100644 100644 a b R100 new.txt",
-    "# branch.head is-a-filename", "? untracked\nwith-a-newline", "",
-  ].join("\0")), { branch: "0123456", detached: true, dirty: false, staged: true, untracked: true, ahead: 0, behind: 0 });
-  assert.deepEqual(parseGitPorcelainV2("# branch.oid (initial)\n# branch.head main\nu UU N... x\n"), {
-    branch: "main", detached: false, dirty: true, staged: false, untracked: false, ahead: 0, behind: 0,
-  });
-});
-
-test("Git shortstat handles missing counters and singular/plural wording", () => {
-  assert.deepEqual(parseGitShortStat(" 2 files changed, 18 insertions(+), 1 deletion(-)\n"), { added: 18, deleted: 1 });
-  assert.deepEqual(parseGitShortStat(" 1 file changed, 1 insertion(+)\n"), { added: 1, deleted: 0 });
-  assert.deepEqual(parseGitShortStat(" 1 file changed, 9 deletions(-)\n"), { added: 0, deleted: 9 });
-  assert.deepEqual(parseGitShortStat(""), { added: 0, deleted: 0 });
-});
-
-test("Git collector serves stale caches during deduplicated probes and recognizes worktrees", { timeout: 16_000 }, async (t) => {
-  if (spawnSync("git", ["--version"], { windowsHide: true }).status !== 0) {
-    t.skip("Git is unavailable");
-    return;
-  }
-  const directory = temporaryDirectory(t);
-  const repo = join(directory, "repo");
-  const worktree = join(directory, "worktree");
-  const nonRepo = join(directory, "elsewhere");
-  mkdirSync(repo);
-  mkdirSync(nonRepo);
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Cometix Test", "-c", "user.email=test@example.invalid",
-    "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false", ...args], { cwd: repo, windowsHide: true, stdio: "pipe" });
-  git("init", "--template=", "-b", "main");
-  const tracked = join(repo, "tracked.txt");
-  writeFileSync(tracked, "first\nold\nlast\n");
-  git("add", "tracked.txt");
-  git("commit", "-m", "initial");
-  git("worktree", "add", "--detach", worktree, "HEAD");
-  const trace = join(directory, "trace.jsonl");
-  overrideEnv(t, "GIT_TRACE2_EVENT", trace);
-  const collector = new GitCollector({ ttlMs: 1000 });
-  try {
-    const now = 10_000;
-    assert.equal(collector.get(undefined, now), null);
-    for (let n = 0; n < 25; n += 1) assert.equal(collector.get(repo, now), null);
-    const clean = await waitFor(() => collector.get(repo, now));
-    assert.equal(clean.branch, "main");
-    assert.equal(clean.isRepo, true);
-    assert.equal(clean.worktree, false);
-    assert.equal(clean.dirty, false);
-    const starts = readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line) as {
-      event: string; argv?: string[];
-    }).filter((event) => event.event === "start" && event.argv?.includes("status"));
-    assert.equal(starts.length, 1);
-
-    writeFileSync(tracked, "first\nnew\nlast\nextra\n");
-    writeFileSync(join(repo, "staged.txt"), "staged\n");
-    git("add", "staged.txt");
-    writeFileSync(join(repo, "untracked.txt"), "untracked\n");
-    assert.equal(collector.get(repo, now + 999), clean);
-    assert.equal(collector.get(repo, now + 1000), clean);
-    const changed = await waitFor(() => {
-      const value = collector.get(repo, now + 1000);
-      return value === clean ? null : value;
-    });
-    assert.equal(changed.dirty, true);
-    assert.equal(changed.staged, true);
-    assert.equal(changed.untracked, true);
-    assert.equal(changed.added, 3);
-    assert.equal(changed.deleted, 1);
-    assert.equal(changed.updatedAt, now + 1000);
-
-    const [linked, outside] = await Promise.all([
-      waitFor(() => collector.get(worktree, now)), waitFor(() => collector.get(nonRepo, now)),
-    ]);
-    assert.equal(linked.worktree, true);
-    assert.equal(linked.detached, true);
-    assert.match(linked.branch, /^[a-f0-9]{7}$/);
-    assert.equal(outside.isRepo, false);
-    assert.equal(collector.get(nonRepo, now + 999), outside);
-  } finally {
-    collector.dispose();
-  }
-  assert.equal(collector.get(repo), null);
-});
-
-test("ledger counts per-thread increments across local midnight and process restarts", (t) => {
-  const directory = temporaryDirectory(t);
-  const path = join(directory, "ledger.json");
-  overrideEnv(t, "CODEX_COMETIX_LEDGER", path);
-  assert.equal(getLedgerPath(), path);
-  const before = new Date(2026, 10, 23, 23, 59).getTime();
-  const after = new Date(2026, 10, 24, 0, 1).getTime();
-  assert.equal(localDateKey(before), "2026-11-23");
-  assert.equal(localDateKey(after), "2026-11-24");
-
-  const ledger = new CostLedger();
-  assert.equal(ledger.record("first", 2, before), 2);
-  assert.equal(ledger.record("second", 1.5, before), 3.5);
-  assert.equal(ledger.record("first", 2, before), 3.5);
-  assert.equal(ledger.record("first", 0.5, before), 3.5);
-  ledger.flushSync();
-
-  const restarted = new CostLedger(path);
-  assert.equal(restarted.getTodayTotal(before), 3.5);
-  assert.equal(restarted.record("first", 2, after), 0);
-  assert.equal(restarted.record("second", 1, after), 0);
-  assert.equal(restarted.record("first", 2.5, after), 0.5);
-  assert.equal(restarted.record("second", 2, after), 1);
-  assert.equal(restarted.record("__proto__", 1, after), 2);
-  assert.equal(restarted.record("first", Infinity, after), 2);
-  restarted.flushSync();
-  const persisted = new CostLedger(path);
-  assert.equal(persisted.getTodayTotal(before), 3.5);
-  assert.equal(persisted.getTodayTotal(after), 2);
-});
-
-test("ledger asynchronously merges checkpoint submissions to the same file", async (t) => {
-  const directory = temporaryDirectory(t);
-  const path = join(directory, "ledger.json");
-  writeFileSync(path, "bad-json");
-  const first = new CostLedger(path);
-  const second = new CostLedger(path);
-  assert.equal(first.getTodayTotal(), 0);
-  first.record("shared", 3);
-  second.record("shared", 2);
-  second.record("other-thread", 1);
-  await waitFor(() => !existsSync(`${path}.lock`) && new CostLedger(path).getTodayTotal() === 4 ? true : null);
-  first.flushSync();
-  second.flushSync();
-  assert.equal(new CostLedger(path).getTodayTotal(), 4);
-});
-
-test("a synchronous ledger flush preserves checkpoints owned by a competing writer", (t) => {
-  const directory = temporaryDirectory(t);
-  const path = join(directory, "ledger.json");
-  const first = new CostLedger(path);
-  first.record("first", 2);
-  first.flushSync();
-
-  mkdirSync(`${path}.lock`);
-  const second = new CostLedger(path);
-  second.record("second", 3);
-  second.flushSync();
-  assert.equal(new CostLedger(path).getTodayTotal(), 5);
-  assert.ok(readdirSync(directory).some((name) => name.endsWith(".pending")));
-  rmdirSync(`${path}.lock`);
-
-  first.record("third", 1);
-  first.flushSync();
-  assert.equal(new CostLedger(path).getTodayTotal(), 6);
-  assert.deepEqual(readdirSync(directory), ["ledger.json"]);
-});
-
-const TRACKER_CONFIG = { ...DEFAULT_CONFIG, modules: { ...DEFAULT_CONFIG.modules, git: false } };
-
-function sessionState(id: string, agent: RunState, used: number, output: number, native?: number): StatuslineState {
-  return { thread: {
-    id, name: null, agent: { state: agent }, model: { display_name: "GPT-5.4", provider: "openai" }, workspace: { cwd: "" },
-    usage: { context: { used_tokens: used, context_window_size: 1000 }, total: { ...exampleUsage, output_tokens: output },
-      cost: native === undefined ? undefined : { total_cost_usd: native } },
-  } };
+    modules: { ...DEFAULT_CONFIG.modules, ...patch.modules },
+    pricingOverrides: { ...patch.pricingOverrides },
+  };
 }
 
-test("session tracker keeps independent sparklines, timing, throughput, and animation ticks", (t) => {
-  const tracker = new SessionTracker({ ledger: new CostLedger(join(temporaryDirectory(t), "ledger.json")) });
-  const start = new Date(2026, 10, 24, 12).getTime();
-  const render = (state: StatuslineState, elapsed: number) => tracker.buildRenderContext(state, TRACKER_CONFIG, "whale", start + elapsed);
-  try {
-    const first = render(sessionState("thread-a", "ready", 100, 0, 0), 0);
-    assert.equal(first.variant, "whale");
-    assert.equal(first.animationTick, 1);
-    assert.deepEqual(first.context, { usedPct: 10, remainingPct: 90, usedTokens: 100, windowSize: 1000,
-      sparklineSamples: [100], deltaTokens: null });
-    assert.deepEqual(first.cost, { sessionUsd: 0, todayUsd: 0, estimated: false });
-    assert.deepEqual(first.cache, { hitPct: 60, cachedTokens: 600_000, totalInputTokens: 1_000_000 });
+describe("collectors", { concurrency: false }, () => {
+  describe("ledger", () => {
+    it("imports a v1 ledger once when the default v2 file is absent and leaves the v1 file untouched", () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-ledger-"));
+      const previousHome = process.env.CODEX_HOME;
+      const previousLedger = process.env.CODEX_COMETIX_LEDGER;
+      const today = localDateKey(Date.UTC(2026, 11, 10, 20));
+      const legacyBody = JSON.stringify({ [today]: { thread: 6.5 } });
+      try {
+        delete process.env.CODEX_COMETIX_LEDGER;
+        process.env.CODEX_HOME = dir;
+        writeFileSync(join(dir, "cometix-ledger.json"), legacyBody);
+        const ledger = new CostLedger();
+        try {
+          assert.equal(getLedgerPath(), join(dir, "cometix-ledger-v2.json"));
+          assert.equal(ledger.getTodayTotal(Date.UTC(2026, 11, 10, 20)), 6.5);
+          assert.equal(ledger.getTodaySummary(Date.UTC(2026, 11, 10, 20)).estimated, true);
+          assert.equal(existsSync(join(dir, "cometix-ledger-v2.json")), true);
+          assert.equal(readFileSync(join(dir, "cometix-ledger.json"), "utf8"), legacyBody);
+          const v2 = JSON.parse(readFileSync(join(dir, "cometix-ledger-v2.json"), "utf8")) as { version: number };
+          assert.equal(v2.version, 2);
+        } finally {
+          ledger.flushSync();
+        }
+      } finally {
+        if (previousHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = previousHome;
+        if (previousLedger === undefined) delete process.env.CODEX_COMETIX_LEDGER;
+        else process.env.CODEX_COMETIX_LEDGER = previousLedger;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
-    const started = render(sessionState("thread-a", "thinking", 100, 10, 1), 1000);
-    assert.deepEqual(started.context.sparklineSamples, [100]);
-    assert.equal(started.context.deltaTokens, 0);
-    assert.deepEqual(started.timing, { turnElapsedSec: 0, sessionElapsedSec: 1, outputTps: null });
-    const working = render(sessionState("thread-a", "working", 130, 110, 1.5), 2000);
-    assert.equal(working.context.deltaTokens, 30);
-    assert.deepEqual(working.context.sparklineSamples, [100, 130]);
-    assert.deepEqual(working.timing, { turnElapsedSec: 1, sessionElapsedSec: 2, outputTps: 100 });
-    const smooth = render(sessionState("thread-a", "working", 140, 130, 1.5), 3000);
-    assert.equal(smooth.timing.outputTps, 72);
-    assert.equal(smooth.animationTick, 4);
+    it("does not import v1 when the v2 file or an explicit path already exists", () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-ledger-skip-"));
+      const today = localDateKey();
+      const v2Path = join(dir, "cometix-ledger-v2.json");
+      writeFileSync(join(dir, "cometix-ledger.json"), JSON.stringify({ [today]: { thread: 100 } }));
+      writeFileSync(v2Path, JSON.stringify({
+        version: 2,
+        retainedFrom: "2020-01-01",
+        baselines: {},
+        days: { [today]: { thread: { native: 1.25 } } },
+      }));
+      const explicit = new CostLedger(v2Path);
+      explicit.flushSync();
+      assert.equal(explicit.getTodayTotal(), 1.25);
+      assert.equal(explicit.getTodaySummary().estimated, false);
 
-    const other = render(sessionState("thread-b", "ready", 200, 200_000), 4000);
-    const estimate = estimateTokenCostUsd(exampleUsage, BUILTIN_PRICING["gpt-5.4"]!);
-    assert.equal(other.cost?.estimated, true);
-    assert.equal(other.cost?.sessionUsd, estimate);
-    assert.equal(other.cost?.todayUsd, 1.5 + estimate!);
-    assert.equal(other.animationTick, 1);
-    assert.deepEqual(other.context.sparklineSamples, [200]);
+      const previous = process.env.CODEX_COMETIX_LEDGER;
+      const envPath = join(dir, "env-ledger.json");
+      process.env.CODEX_COMETIX_LEDGER = envPath;
+      try {
+        const fromEnv = new CostLedger();
+        fromEnv.flushSync();
+        assert.equal(fromEnv.getTodayTotal(), 0);
+        assert.equal(existsSync(envPath), false);
+      } finally {
+        if (previous === undefined) delete process.env.CODEX_COMETIX_LEDGER;
+        else process.env.CODEX_COMETIX_LEDGER = previous;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
-    for (let step = 0; step < 10; step += 1) {
-      render(sessionState("thread-a", "working", 150 + step, 131 + step, 1.5), 5000 + step * 1000);
+    it("banks same-day drops (/clear), resists stale peer merges, lets native zero suppress estimates, and folds 30 days into baselines", () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-ledger-math-"));
+      const file = join(dir, "ledger.json");
+      const ledger = new CostLedger(file);
+      const day0 = new Date(2026, 11, 9, 15, 0, 0).getTime();
+      const now = new Date(2026, 11, 10, 15, 0, 0).getTime();
+      const day2 = new Date(2026, 11, 11, 15, 0, 0).getTime();
+      try {
+        // CCometixLine-style banked: 0 -> 4 -> /clear(0) -> 1.5 = 5.5, second clear -> 0.2 = 5.7
+        assert.equal(ledger.record("session", 0, "native", now), 0);
+        assert.equal(ledger.record("session", 4, "native", now), 4);
+        assert.equal(ledger.record("session", 0, "native", now), 4);
+        assert.equal(ledger.record("session", 1.5, "native", now), 5.5);
+        assert.equal(ledger.record("session", 0.2, "native", now), 5.7);
+        assert.equal(ledger.getTodaySummary(now).estimated, false);
+        ledger.flushSync();
+
+        // Reload from disk preserves banked state and continues advancing cleanly
+        const reloaded = new CostLedger(file);
+        assert.equal(reloaded.getTodayTotal(now), 5.7);
+        assert.equal(reloaded.record("session", 0.8, "native", now), 6.3);
+        reloaded.flushSync();
+
+        // Cross-day + mid-day /clear: Day0=10, Day1=14 -> clear(0) -> 1.5 => Day1=5.5; Day2=2.2 => Day2=0.7
+        const cross = new CostLedger(join(dir, "cross.json"));
+        cross.record("t-cross", 10, "native", day0);
+        assert.equal(cross.record("t-cross", 14, "native", now), 4);
+        assert.equal(cross.record("t-cross", 0, "native", now), 4);
+        assert.equal(cross.record("t-cross", 1.5, "native", now), 5.5);
+        assert.equal(Number(cross.record("t-cross", 2.2, "native", day2).toFixed(4)), 0.7);
+        // Reset right after midnight before first Day1 tick (10 -> 1.5 => Day1=1.5)
+        cross.record("t-midnight", 10, "native", day0);
+        assert.equal(cross.record("t-midnight", 1.5, "native", now), 5.5 + 1.5);
+        cross.flushSync();
+
+        // Stale peer snapshot on disk (resets=0, native=3) must NOT double-bank active 5.0
+        const peerFile = join(dir, "peer.json");
+        const todayKey = localDateKey(now);
+        writeFileSync(peerFile, JSON.stringify({
+          version: 2,
+          retainedFrom: "2020-01-01",
+          baselines: {},
+          days: { [todayKey]: { t: { native: 5 } } },
+        }));
+        writeFileSync(`${peerFile}.12345-${randomUUID()}.pending`, JSON.stringify({
+          version: 2,
+          retainedFrom: "2020-01-01",
+          baselines: {},
+          days: { [todayKey]: { t: { native: 3 } } },
+        }));
+        const peerLedger = new CostLedger(peerFile);
+        assert.equal(peerLedger.getTodayTotal(now), 5);
+        peerLedger.flushSync();
+
+        const mixed = new CostLedger(join(dir, "mixed.json"));
+        mixed.record("est", 4, "estimated", now);
+        assert.equal(mixed.getTodaySummary(now).cost, 4);
+        assert.equal(mixed.getTodaySummary(now).estimated, true);
+        mixed.record("est", 0, "native", now);
+        assert.equal(mixed.getTodaySummary(now).cost, 0);
+        assert.equal(mixed.getTodaySummary(now).estimated, false);
+
+        const folded = new CostLedger(join(dir, "fold.json"));
+        const old = new Date(2026, 11, 10, 15, 0, 0);
+        old.setDate(old.getDate() - 40);
+        folded.record("thread", 2, "native", old.getTime());
+        folded.record("thread", 5, "native", now);
+        assert.equal(folded.getTodayTotal(now), 3);
+        assert.equal(folded.getTodaySummary(now).estimated, false);
+        folded.flushSync();
+        mixed.flushSync();
+      } finally {
+        ledger.flushSync();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("reclaims a dead stale lock and refuses a live owner's lock", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-lock-"));
+      const file = join(dir, "ledger.json");
+      const lock = `${file}.lock`;
+      const dead = `owner-2147483646-${randomUUID()}`;
+      mkdirSync(lock);
+      const marker = join(lock, dead);
+      writeFileSync(marker, "");
+      const stale = new Date(Date.now() - 120_000);
+      utimesSync(marker, stale, stale);
+      utimesSync(lock, stale, stale);
+      const ledger = new CostLedger(file);
+      try {
+        ledger.record("thread", 2.5, "native");
+        let reclaimed = false;
+        for (let i = 0; i < 40; i += 1) {
+          if (existsSync(file) && !existsSync(lock)) {
+            reclaimed = true;
+            break;
+          }
+          await delay(50);
+        }
+        assert.equal(reclaimed, true);
+        const revived = new CostLedger(file);
+        assert.equal(revived.getTodayTotal(), 2.5);
+        revived.flushSync();
+      } finally {
+        ledger.flushSync();
+      }
+
+      const liveFile = join(dir, "live.json");
+      const liveLock = `${liveFile}.lock`;
+      const liveName = `owner-${process.pid}-${randomUUID()}`;
+      mkdirSync(liveLock);
+      const liveMarker = join(liveLock, liveName);
+      writeFileSync(liveMarker, "");
+      utimesSync(liveMarker, stale, stale);
+      const live = new CostLedger(liveFile);
+      try {
+        live.record("thread", 8, "native");
+        await delay(500);
+        assert.equal(existsSync(liveLock), true);
+        assert.equal(existsSync(liveFile), false);
+      } finally {
+        rmSync(liveLock, { recursive: true, force: true });
+        live.flushSync();
+        await delay(200);
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    });
+  });
+
+  describe("session tracker", () => {
+    const now = Date.UTC(2026, 11, 10, 18, 0, 0);
+
+    function state(patch: Partial<StatuslineState> = {}): StatuslineState {
+      return {
+        app: { cli_version: "0.175.0", display_mode: "standard" },
+        thread: {
+          id: "thread-1",
+          name: null,
+          agent: { state: "ready" },
+          model: { id: "gpt-5", display_name: "GPT-5", provider: "openai" },
+          workspace: { cwd: "D:/repos/cometix" },
+          usage: { context: { used_percentage: 40, used_tokens: 40, context_window_size: 100 } },
+        },
+        ...patch,
+      };
     }
-    const waiting = render(sessionState("thread-a", "waiting", 159, 140, 1.5), 15_000);
-    assert.deepEqual(waiting.context.sparklineSamples, [152, 153, 154, 155, 156, 157, 158, 159]);
-    assert.deepEqual(first.context.sparklineSamples, [100]);
-    assert.deepEqual(waiting.timing, { turnElapsedSec: null, sessionElapsedSec: 15, outputTps: null });
-    const nextTurn = render(sessionState("thread-a", "working", 120, 8, 1.5), 16_000);
-    assert.equal(nextTurn.context.deltaTokens, -39);
-    assert.deepEqual(nextTurn.timing, { turnElapsedSec: 0, sessionElapsedSec: 16, outputTps: null });
-    assert.equal(render({}, 17_000).animationTick, 1);
-    assert.equal(render({}, 18_000).animationTick, 2);
-  } finally {
-    tracker.dispose();
+
+    it("keeps quota percents above 100 and leaves elapsed null when the reset is unknown", () => {
+      const metrics = computeQuotaMetrics([
+        {
+          limit_id: "other",
+          limit_name: null,
+          primary_limit: { used_percent: 1, window_minutes: 300, resets_at: 1 },
+          secondary_limit: null,
+        },
+        {
+          limit_id: "codex",
+          limit_name: null,
+          primary_limit: { used_percent: 137.4, window_minutes: 10080, resets_at: now / 1000 + 86_400 },
+          secondary_limit: { used_percent: 12, window_minutes: 300, resets_at: null },
+        },
+      ], now);
+      assert.deepEqual(metrics.map((metric) => metric.label), ["5h", "7d"]);
+      const five = metrics[0]!;
+      const week = metrics[1]!;
+      assert.equal(five.usedPct, 12);
+      assert.equal(five.remainingPct, 88);
+      assert.equal(five.elapsedPct, null);
+      assert.equal(five.paceDeltaPct, null);
+      assert.equal(five.expired, false);
+      assert.equal(week.usedPct, 137.4);
+      assert.equal(week.remainingPct, 0);
+      assert.equal(week.expired, false);
+
+      const expiredAt = now / 1000 - 10;
+      const expired = computeQuotaMetrics([{
+        limit_id: "codex",
+        limit_name: null,
+        primary_limit: { used_percent: 80, window_minutes: 300, resets_at: expiredAt },
+        secondary_limit: null,
+      }], now);
+      assert.equal(expired[0]!.expired, true);
+      assert.equal(expired[0]!.resetText, null);
+      assert.equal(expired[0]!.paceDeltaPct, null);
+      assert.equal(formatResetTime(Number.NaN, now), "");
+      assert.match(formatResetTime(now / 1000 + 3600, now), /^\d{2}:\d{2}$/);
+      assert.match(formatResetTime(now / 1000 + 3 * 86_400, now), /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d{2}:\d{2}$/);
+    });
+
+    it("computes pace from the remaining window and does not invent a zero elapsed percent", () => {
+      const resetsAt = now / 1000 + 9_000;
+      assert.equal(computeElapsedPct(300, resetsAt, now), 50);
+      assert.equal(computePaceDeltaPct(60, 300, resetsAt, now), 10);
+      assert.equal(computePaceDeltaPct(40, 300, resetsAt, now), -10);
+      assert.equal(computeElapsedPct(300, null, now), null);
+      assert.equal(computeElapsedPct(0, resetsAt, now), null);
+      assert.equal(computePaceDeltaPct(60, null, resetsAt, now), null);
+    });
+
+    it("records native cost without an estimate and prices tokens only when native cost is absent", () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-session-"));
+      const ledger = new CostLedger(join(dir, "ledger.json"));
+      const tracker = new SessionTracker({
+        ledger,
+        git: new GitCollector(),
+        modelsRegistry: new LocalModelsRegistry({
+          modelsCachePath: join(dir, "missing-models.json"),
+          externalPricesPath: join(dir, "missing-prices.json"),
+        }),
+      });
+      try {
+        const native = tracker.buildRenderContext(state({
+          thread: {
+            id: "priced",
+            name: null,
+            agent: { state: "working" },
+            model: { id: "gpt-5", display_name: "GPT-5", provider: "openai" },
+            workspace: { cwd: "D:/repos/cometix" },
+            usage: {
+              context: { used_tokens: 25, context_window_size: 200 },
+              cost: { total_cost_usd: 2 },
+            },
+          },
+        }), config({ modules: { git: false } }), now);
+        assert.equal(native.cost.sessionUsd, 2);
+        assert.equal(native.cost.estimated, false);
+        assert.equal(native.cost.todayUsd, 2);
+        assert.equal(native.cost.todayEstimated, false);
+        assert.equal(native.context.usedPct, 12.5);
+        assert.equal(native.git, null);
+
+        const estimated = tracker.buildRenderContext(state({
+          thread: {
+            id: "estimated",
+            name: null,
+            agent: { state: "ready" },
+            model: { id: "gpt-5", display_name: "GPT-5", provider: "openai" },
+            workspace: { cwd: "D:/repos/cometix" },
+            usage: {
+              context: {},
+              total: {
+                total_input_tokens: 1_000_000,
+                cache_read_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                other_input_tokens: 1_000_000,
+                output_tokens: 0,
+              },
+            },
+          },
+        }), config({
+          modules: { git: false },
+          pricingOverrides: { "gpt-5": { inputPerMillion: 3, cachedInputPerMillion: 0, outputPerMillion: 0 } },
+        }), now);
+        assert.equal(estimated.cost.sessionUsd, 3);
+        assert.equal(estimated.cost.estimated, true);
+        assert.equal(estimated.cost.todayEstimated, true);
+        assert.equal(estimated.context.usedPct, null);
+      } finally {
+        tracker.dispose();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("drops idle threads after two hours and caps the live set at 128", () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-threads-"));
+      const ledger = new CostLedger(join(dir, "ledger.json"));
+      const tracker = new SessionTracker({ ledger, git: new GitCollector() });
+      const quiet = config({ modules: { git: false, cost: false, todayCost: false } });
+      try {
+        const first = tracker.buildRenderContext(state(), quiet, now);
+        assert.equal(first.timing.sessionElapsedSec, 0);
+        const later = tracker.buildRenderContext(state(), quiet, now + 5_000);
+        assert.equal(later.timing.sessionElapsedSec, 5);
+        const restarted = tracker.buildRenderContext(state(), quiet, now + 5_000 + 2 * 60 * 60 * 1000);
+        assert.equal(restarted.timing.sessionElapsedSec, 0);
+
+        for (let i = 0; i < 129; i += 1) {
+          tracker.buildRenderContext(state({
+            thread: {
+              id: `id-${i}`,
+              name: null,
+              agent: { state: "ready" },
+              model: { display_name: "GPT-5", provider: "openai" },
+              workspace: { cwd: "D:/repos/cometix" },
+              usage: { context: {} },
+            },
+          }), quiet, now);
+        }
+        const evicted = tracker.buildRenderContext(state({
+          thread: {
+            id: "id-0",
+            name: null,
+            agent: { state: "ready" },
+            model: { display_name: "GPT-5", provider: "openai" },
+            workspace: { cwd: "D:/repos/cometix" },
+            usage: { context: {} },
+          },
+        }), quiet, now + 1_000);
+        assert.equal(evicted.timing.sessionElapsedSec, 0);
+      } finally {
+        tracker.dispose();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("git", () => {
+    const shimDir = mkdtempSync(join(tmpdir(), "cometix-git-shim-"));
+    const csc = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
+    let previousPath: string | undefined;
+
+    before(() => {
+      assert.equal(existsSync(csc), true);
+      const source = join(shimDir, "GitShim.cs");
+      writeFileSync(source, `
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+class GitShim {
+  static int Main(string[] args) {
+    string log = Environment.GetEnvironmentVariable("GIT_SHIM_LOG");
+    if (!string.IsNullOrEmpty(log)) {
+      var sb = new StringBuilder();
+      sb.Append("ARGS");
+      foreach (var arg in args) sb.Append('\\t').Append(arg);
+      sb.Append('\\n');
+      foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables()) {
+        string key = (string)entry.Key;
+        if (key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase) || key == "LC_ALL" || key == "LANGUAGE") {
+          sb.Append("ENV\\t").Append(key).Append('=').Append(entry.Value).Append('\\n');
+        }
+      }
+      using (var mutex = new Mutex(false, "CometixGitShimLog")) {
+        mutex.WaitOne();
+        try { File.AppendAllText(log, sb.ToString()); }
+        finally { mutex.ReleaseMutex(); }
+      }
+    }
+    string sleep = Environment.GetEnvironmentVariable("GIT_SHIM_SLEEP_MS");
+    if (!string.IsNullOrEmpty(sleep)) Thread.Sleep(int.Parse(sleep));
+    string joined = string.Join(" ", args);
+    if (joined.Contains("status")) {
+      Console.Write(File.ReadAllText(Environment.GetEnvironmentVariable("GIT_SHIM_STATUS")));
+      return 0;
+    }
+    if (joined.Contains("rev-parse")) {
+      Console.WriteLine(Environment.GetEnvironmentVariable("GIT_SHIM_GIT_DIR") ?? "C:/repo/.git");
+      Console.WriteLine(Environment.GetEnvironmentVariable("GIT_SHIM_COMMON") ?? "C:/repo/.git");
+      return 0;
+    }
+    if (joined.Contains("diff")) {
+      if (Environment.GetEnvironmentVariable("GIT_SHIM_DIFF_FAIL") == "1") return 1;
+      Console.WriteLine(Environment.GetEnvironmentVariable("GIT_SHIM_SHORTSTAT") ?? " 1 file changed, 4 insertions(+), 1 deletion(-)");
+      return 0;
+    }
+    return 0;
   }
-});
+}
+`);
+      execFileSync(csc, ["/nologo", `/out:${join(shimDir, "git.exe")}`, source], { windowsHide: true });
+      previousPath = process.env.PATH;
+      process.env.PATH = `${shimDir}${delimiter}${previousPath ?? ""}`;
+    });
 
-test("session quotas prefer Codex, order 5h and 7d, and use local reset times and clamped pace", (t) => {
-  const tracker = new SessionTracker({ ledger: new CostLedger(join(temporaryDirectory(t), "ledger.json")) });
-  const now = new Date(2026, 10, 26, 10, 0).getTime();
-  const near = new Date(2026, 10, 26, 13, 0).getTime() / 1000;
-  const far = new Date(2026, 10, 28, 16, 8).getTime() / 1000;
-  assert.equal(formatResetTime(near, now), "13:00");
-  assert.equal(formatResetTime(far, now), "Sat 16:08");
-  assert.equal(computePaceDeltaPct(30, 300, near, now), -10);
-  assert.equal(computePaceDeltaPct(30, 300, now / 1000 - 60, now), -70);
-  assert.equal(computePaceDeltaPct(30, 300, far, now), 30);
-  assert.equal(computePaceDeltaPct(30, null, near, now), null);
-  assert.equal(computePaceDeltaPct(30, 300, null, now), null);
+    after(async () => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await delay(300);
+      rmSync(shimDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    });
 
-  const unsupported: RateLimitSnapshot = { limit_id: "misc", limit_name: null, primary_limit: null, secondary_limit: null };
-  const fallback: RateLimitSnapshot = { ...unsupported, limit_id: "other", primary_limit: {
-    used_percent: 5, window_minutes: 300, resets_at: null,
-  } };
-  const codex: RateLimitSnapshot = { ...unsupported, limit_id: "codex",
-    primary_limit: { used_percent: 120, window_minutes: 10080, resets_at: far },
-    secondary_limit: { used_percent: 30, window_minutes: 300, resets_at: near },
-  };
-  try {
-    const chosen = tracker.buildRenderContext({ account: { rate_limits: [unsupported, fallback, codex] } }, TRACKER_CONFIG, "standard", now);
-    assert.deepEqual(chosen.quotas[0], { label: "5h", usedPct: 30, remainingPct: 70, windowMinutes: 300,
-      resetsAt: near, resetText: "13:00", paceDeltaPct: -10 });
-    assert.equal(chosen.quotas[1]?.label, "7d");
-    assert.equal(chosen.quotas[1]?.usedPct, 100);
-    const alternative = tracker.buildRenderContext({ account: { rate_limits: [unsupported, fallback, { ...unsupported, limit_id: "codex" }] } },
-      TRACKER_CONFIG, "standard", now);
-    assert.equal(alternative.quotas[0]?.usedPct, 5);
-    assert.equal(alternative.quotas[0]?.resetText, null);
-  } finally {
-    tracker.dispose();
-  }
-});
+    function porcelain(branch: string): string {
+      return [
+        `# branch.head ${branch}`,
+        "# branch.oid abcdef1234567890abcdef1234567890abcd",
+        "# branch.ab +2 -1",
+        "1 .M N... 100644 100644 100644 abc def file.txt",
+        "",
+      ].join("\0");
+    }
 
-const INSTALL_CONFIG = {
-  serverName: ENTRYPOINTS.SERVER_NAME,
-  toolName: ENTRYPOINTS.WHALE_TOOL,
-  nodePath: String.raw`C:\Program Files\nodejs\node.exe`,
-  bundlePath: String.raw`D:\O'Brien\with # marker\index.mjs`,
-};
+    function arm(logPath: string, statusPath: string, status: string): void {
+      writeFileSync(statusPath, status);
+      process.env.GIT_SHIM_LOG = logPath;
+      process.env.GIT_SHIM_STATUS = statusPath;
+      process.env.GIT_SHIM_SHORTSTAT = " 1 file changed, 4 insertions(+), 1 deletion(-)";
+      process.env.GIT_SHIM_GIT_DIR = "C:/repo/.git";
+      process.env.GIT_SHIM_COMMON = "C:/repo/.git";
+      delete process.env.GIT_SHIM_DIFF_FAIL;
+      delete process.env.GIT_SHIM_SLEEP_MS;
+    }
 
-test("installer surgically updates TOML while preserving CRLF, unrelated values, and comments", () => {
-  const untouched = [
-    "# Existing user settings", 'model = "a # in string"', 'developer_instructions = """',
-    "[tui]", 'status_line_provider = { server = "fake", tool = "leave me" }', '"""',
-    "", "[[skills.config]]", "enabled = true", "", "[mcp_servers.keep-me]", "command = 'tool # path' # untouched",
-    "[mcp_servers.keep-me.env]", "VAR = 'visible'", "[profiles.alt.features]", "tui_extensions_statusline = false",
-  ].join("\r\n");
-  const original = `\uFEFF${untouched}\r\n\r\n${[
-    '[ "features" ] # existing features', '  "tui_extensions_statusline" = false   # feature comment',
-    "", "[tui]", 'status_line = ["model"] # keep built-in selection',
-    "status_line_provider = { server = 'local-session-status', tool = 'statusline' } # pin provider",
-    "", "[mcp_servers . 'codex-cometix'] # matching server", 'url = "https://example.invalid" # old transport',
-    "startup_timeout_sec = 3 # retained option", "[mcp_servers.codex-cometix.env]", "VAR = 'preserved'",
-    "", "[mcp_servers.local-session-status] # former provider", "command = 'python' # former command",
-    "[mcp_servers.local-session-status.env]", "OLD = 'expired'", "",
-  ].join("\r\n")}`;
-  const options = { ...INSTALL_CONFIG, removeLegacyServers: ["local-session-status"] };
-  const installed = updateCodexConfigToml(original, options);
-  assert.ok(installed.startsWith(`\uFEFF${untouched}\r\n`));
-  assert.equal(installed.replaceAll("\r\n", "").includes("\n"), false);
-  assert.ok(installed.includes('  "tui_extensions_statusline" = true   # feature comment'));
-  assert.ok(installed.includes('status_line_provider = { server = "codex-cometix", tool = "statusline-whale" } # pin provider'));
-  assert.ok(installed.includes(`command = '${options.nodePath}'`));
-  assert.ok(installed.includes(`args = [${JSON.stringify(options.bundlePath)}]`));
-  for (const fragment of ["# former provider", "# former command", "# old transport", "startup_timeout_sec = 3 # retained option", "VAR = 'preserved'"]) {
-    assert.ok(installed.includes(fragment));
-  }
-  assert.ok(!installed.includes("[mcp_servers.local-session-status"));
-  assert.ok(!installed.includes('url = "https://example.invalid"'));
-  assert.equal(updateCodexConfigToml(installed, options), installed);
+    function statusCalls(logPath: string): number {
+      if (!existsSync(logPath)) return 0;
+      return readFileSync(logPath, "utf8").split("\n").filter((row) => row.includes("\tstatus")).length;
+    }
 
-  const removed = removeCodexConfigToml(installed, ENTRYPOINTS.SERVER_NAME);
-  assert.ok(removed.startsWith(`\uFEFF${untouched}\r\n`));
-  assert.ok(removed.includes("# pin provider"));
-  assert.ok(removed.includes('status_line = ["model"] # keep built-in selection'));
-  assert.ok(removed.includes('"tui_extensions_statusline" = true'));
-  assert.ok(!removed.includes('status_line_provider = { server = "codex-cometix"'));
-  assert.ok(!removed.includes("[mcp_servers.codex-cometix.env]"));
-  assert.equal(removeCodexConfigToml(removed, ENTRYPOINTS.SERVER_NAME), removed);
-});
+    async function waitFor(pred: () => boolean, ms = 4000): Promise<void> {
+      const start = Date.now();
+      while (Date.now() - start < ms) {
+        if (pred()) return;
+        await delay(20);
+      }
+      throw new Error("timed out waiting for git collector");
+    }
 
-test("installer recognizes inline, dotted, and subtable TOML configuration", () => {
-  const inline = [
-    "features = { other = true, tui_extensions_statusline = false }",
-    "tui = { theme = 'light', status_line_provider = { server = 'elsewhere', tool = 'other' } } # keep",
-    "mcp_servers = { 'codex-cometix' = { command = 'old', timeout = 5 }, keep = { command = 'other' } }", "",
-  ].join("\n");
-  const installed = updateCodexConfigToml(inline, INSTALL_CONFIG);
-  assert.ok(installed.includes("features = { other = true, tui_extensions_statusline = true }"));
-  assert.ok(installed.includes("timeout = 5"));
-  assert.ok(installed.includes('server = "codex-cometix"'));
-  const removed = removeCodexConfigToml(installed, ENTRYPOINTS.SERVER_NAME);
-  assert.ok(removed.includes("theme = 'light'"));
-  assert.ok(removed.includes("keep = { command = 'other' }"));
-  assert.ok(removed.includes("# keep"));
-  assert.ok(!removed.includes("status_line_provider"));
-  assert.ok(!removed.includes("codex-cometix"));
+    it("parses porcelain v2 without treating untracked or staged-only files as dirty worktree edits", () => {
+      const parsed = parseGitPorcelainV2([
+        "# branch.head (detached)",
+        "# branch.oid abcdef1234567890",
+        "# branch.ab +3 -4",
+        "? untracked.txt",
+        "1 M. N... 100644 100644 100644 abc def staged.txt",
+        "u UU N... 100644 100644 100644 abc def conflict.txt",
+      ].join("\n"));
+      assert.equal(parsed.detached, true);
+      assert.equal(parsed.branch, "abcdef1");
+      assert.equal(parsed.ahead, 3);
+      assert.equal(parsed.behind, 4);
+      assert.equal(parsed.untracked, true);
+      assert.equal(parsed.staged, true);
+      assert.equal(parsed.dirty, true);
+      const untrackedOnly = parseGitPorcelainV2("# branch.head main\n? only.txt\n");
+      assert.equal(untrackedOnly.dirty, false);
+      assert.equal(untrackedOnly.untracked, true);
+      assert.equal(untrackedOnly.staged, false);
+      assert.deepEqual(parseGitShortStat(" 2 files changed, 10 insertions(+)\n"), { added: 10, deleted: 0 });
+      assert.deepEqual(parseGitShortStat(" 1 file changed, 1 insertion(+), 2 deletions(-)\n"), { added: 1, deleted: 2 });
+    });
 
-  const dotted = [
-    "features.other = true", "tui.theme = 'light'", "mcp_servers.codex-cometix.env.VAR = 'value'", "",
-    '[tui.status_line_provider]', 'server = "elsewhere" # old server', 'tool = "other"', "",
-  ].join("\n");
-  const updated = updateCodexConfigToml(dotted, INSTALL_CONFIG);
-  assert.ok(updated.includes("features.tui_extensions_statusline = true"));
-  assert.ok(updated.includes('tui.status_line_provider = { server = "codex-cometix", tool = "statusline-whale" }'));
-  assert.ok(updated.includes("mcp_servers.codex-cometix.command"));
-  assert.ok(updated.includes("# old server"));
+    it("strips repository env and isolates the worktree flag", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-git-env-"));
+      const cwd = join(dir, "repo");
+      mkdirSync(cwd);
+      const logPath = join(dir, "git.log");
+      arm(logPath, join(dir, "status"), porcelain("main"));
+      process.env.GIT_SHIM_GIT_DIR = "C:/repo/.git/worktrees/main";
+      process.env.GIT_SHIM_COMMON = "C:/repo/.git";
+      process.env.GIT_DIR = "SENTINEL_GIT_DIR";
+      process.env.GIT_WORK_TREE = "SENTINEL_WORK_TREE";
+      process.env.GIT_COMMON_DIR = "SENTINEL_COMMON";
+      process.env.GIT_INDEX_FILE = "SENTINEL_INDEX";
+      process.env.GIT_OBJECT_DIRECTORY = "SENTINEL_OBJECTS";
+      process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = "SENTINEL_ALTERNATE";
+      process.env.GIT_SUPER_PREFIX = "SENTINEL_SUPER";
+      const git = new GitCollector({ ttlMs: 50, timeoutMs: 3000 });
+      try {
+        await waitFor(() => git.get(cwd)?.isRepo === true);
+        const snap = git.get(cwd);
+        assert.equal(snap?.worktree, true);
+        assert.equal(snap?.repoName, "repo");
+        assert.equal(snap?.added, 4);
+        assert.equal(snap?.deleted, 1);
+        const log = readFileSync(logPath, "utf8");
+        assert.match(log, /--no-optional-locks/);
+        assert.match(log, /LC_ALL=C/);
+        assert.match(log, /LANGUAGE=C/);
+        assert.equal(log.includes("SENTINEL_"), false);
+      } finally {
+        git.dispose();
+        for (const key of [
+          "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+          "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SUPER_PREFIX",
+        ]) delete process.env[key];
+        await delay(100);
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    });
 
-  const anotherProvider = "[tui]\nstatus_line_provider = { server = 'other', tool = 'keep' }\n";
-  assert.equal(removeCodexConfigToml(`${anotherProvider}[mcp_servers.codex-cometix]\ncommand = 'old'\n`, ENTRYPOINTS.SERVER_NAME), anotherProvider);
-  const multilineServer = `[tui.status_line_provider]\nserver = """codex-cometix"""\ntool = 'statusline'\n`;
-  assert.equal(removeCodexConfigToml(multilineServer, ENTRYPOINTS.SERVER_NAME), "");
-});
+    it("keeps diff counts on the same branch and clears them when the branch changed", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-git-diff-"));
+      const cwd = join(dir, "repo");
+      mkdirSync(cwd);
+      const logPath = join(dir, "git.log");
+      const statusPath = join(dir, "status");
+      arm(logPath, statusPath, porcelain("main"));
+      const git = new GitCollector({ ttlMs: 40, timeoutMs: 3000 });
+      try {
+        await waitFor(() => git.get(cwd)?.added === 4 && git.get(cwd)?.branch === "main");
+        const calls = statusCalls(logPath);
+        process.env.GIT_SHIM_DIFF_FAIL = "1";
+        await waitFor(() => {
+          git.get(cwd);
+          return statusCalls(logPath) > calls && git.get(cwd)?.added === 4 && git.get(cwd)?.deleted === 1;
+        });
+        writeFileSync(statusPath, porcelain("feature"));
+        const switched = statusCalls(logPath);
+        await waitFor(() => {
+          const snap = git.get(cwd);
+          return statusCalls(logPath) > switched && snap?.branch === "feature" && snap.added === 0 && snap.deleted === 0;
+        });
+      } finally {
+        delete process.env.GIT_SHIM_DIFF_FAIL;
+        git.dispose();
+        await delay(100);
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    });
 
-test("install and uninstall write an isolated config and remove the legacy file only on request", (t) => {
-  const directory = temporaryDirectory(t);
-  const configTomlPath = join(directory, "config.toml");
-  const legacyPythonPath = join(directory, "session-status.py");
-  const bundlePath = join(directory, "index.mjs");
-  writeFileSync(configTomlPath, "# preserve\n[mcp_servers.local-session-status]\ncommand = 'python'\n");
-  writeFileSync(legacyPythonPath, "# old provider\n");
-  const options = { configTomlPath, bundlePath, legacyPythonPath, defaultVariant: "whale" as const };
-  assert.deepEqual(installStatusline(options), { configPath: configTomlPath, removedLegacyFile: false });
-  assert.ok(existsSync(legacyPythonPath));
-  assert.ok(readFileSync(configTomlPath, "utf8").includes("[mcp_servers.local-session-status]"));
-  assert.deepEqual(installStatusline({ ...options, removeLegacyPython: true }), { configPath: configTomlPath, removedLegacyFile: true });
-  assert.ok(!existsSync(legacyPythonPath));
-  assert.ok(readFileSync(configTomlPath, "utf8").includes('tool = "statusline-whale"'));
-  assert.deepEqual(uninstallStatusline({ configTomlPath }), { configPath: configTomlPath, changed: true });
-  assert.deepEqual(uninstallStatusline({ configTomlPath }), { configPath: configTomlPath, changed: false });
-  assert.ok(readFileSync(configTomlPath, "utf8").startsWith("# preserve\n"));
+    it("runs at most three refreshes at once", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cometix-git-cap-"));
+      const logPath = join(dir, "git.log");
+      arm(logPath, join(dir, "status"), porcelain("main"));
+      process.env.GIT_SHIM_SLEEP_MS = "1500";
+      const collectors: GitCollector[] = [];
+      try {
+        for (let i = 0; i < 4; i += 1) {
+          const cwd = join(dir, `repo-${i}`);
+          mkdirSync(cwd);
+          const git = new GitCollector({ ttlMs: 50, timeoutMs: 5000 });
+          collectors.push(git);
+          git.get(cwd);
+        }
+        await delay(250);
+        assert.equal(statusCalls(logPath), 3);
+      } finally {
+        for (const git of collectors) git.dispose();
+        delete process.env.GIT_SHIM_SLEEP_MS;
+        await delay(800);
+        rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    });
+  });
 });

@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ModelPriceRate } from "../protocol/types.js";
+import type { ModelPriceRate, TokenUsage } from "../protocol/types.js";
 
 /**
  * Local Codex model metadata reader (`$CODEX_HOME/models_cache.json` or `~/.codex/models_cache.json`)
@@ -37,31 +37,69 @@ function isNonNegNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+export function isModelPriceRate(value: unknown): value is ModelPriceRate {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const rate = value as Partial<ModelPriceRate>;
+  return (
+    isNonNegNum(rate.inputPerMillion) &&
+    isNonNegNum(rate.cachedInputPerMillion) &&
+    isNonNegNum(rate.outputPerMillion) &&
+    (rate.cacheWritePerMillion === undefined || isNonNegNum(rate.cacheWritePerMillion))
+  );
+}
+
+export function estimateTokenCostUsd(
+  usage: TokenUsage | null | undefined,
+  rate: ModelPriceRate | null | undefined,
+): number | null {
+  if (!usage || !isModelPriceRate(rate)) return null;
+  const tokens = (value: unknown) => isNonNegNum(value) ? value : 0;
+  const otherInput = tokens(usage.other_input_tokens) / 1e6;
+  const cacheWrite = tokens(usage.cache_write_input_tokens) / 1e6;
+  const cached = tokens(usage.cache_read_input_tokens) / 1e6;
+  const output = tokens(usage.output_tokens) / 1e6;
+  if (otherInput === 0 && cacheWrite === 0 && cached === 0 && output === 0) return null;
+  const cacheWriteRate = isNonNegNum(rate.cacheWritePerMillion)
+    ? rate.cacheWritePerMillion
+    : rate.inputPerMillion;
+  const usd =
+    otherInput * rate.inputPerMillion +
+    cacheWrite * cacheWriteRate +
+    cached * rate.cachedInputPerMillion +
+    output * rate.outputPerMillion;
+  return Number.isFinite(usd) ? usd : null;
+}
+
 function extractPriceRate(raw: unknown): ModelPriceRate | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
 
-  if (
-    isNonNegNum(obj.inputPerMillion) &&
-    isNonNegNum(obj.cachedInputPerMillion) &&
-    isNonNegNum(obj.outputPerMillion)
-  ) {
-    return {
+  if (isModelPriceRate(obj)) {
+    const out: ModelPriceRate = {
       inputPerMillion: obj.inputPerMillion,
       cachedInputPerMillion: obj.cachedInputPerMillion,
       outputPerMillion: obj.outputPerMillion,
     };
+    if (isNonNegNum(obj.cacheWritePerMillion)) {
+      out.cacheWritePerMillion = obj.cacheWritePerMillion;
+    }
+    return out;
   }
 
   const input = obj.input_per_million ?? obj.input_cost_per_million ?? obj.in;
   const cached = obj.cached_input_per_million ?? obj.cache_read_per_million ?? obj.cache ?? input;
+  const cacheWrite = obj.cache_write_per_million ?? obj.cache_write_input_per_million ?? obj.cw;
   const output = obj.output_per_million ?? obj.output_cost_per_million ?? obj.out;
   if (isNonNegNum(input) && isNonNegNum(cached) && isNonNegNum(output)) {
-    return {
+    const out: ModelPriceRate = {
       inputPerMillion: input,
       cachedInputPerMillion: cached,
       outputPerMillion: output,
     };
+    if (isNonNegNum(cacheWrite)) {
+      out.cacheWritePerMillion = cacheWrite;
+    }
+    return out;
   }
 
   return undefined;
@@ -107,6 +145,46 @@ export function getCodexModelsCachePath(): string {
 
 export function getExternalPricesPath(): string {
   return process.env.CODEX_COMETIX_PRICES || join(codexHomeDir(), "cometix-prices.json");
+}
+
+function isModelKeyBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === "-" || ch === ".";
+}
+
+function modelKeyIndex(value: string, key: string): number {
+  if (!key) return -1;
+  for (let index = value.indexOf(key); index !== -1; index = value.indexOf(key, index + 1)) {
+    if (isModelKeyBoundary(value[index - 1]) && isModelKeyBoundary(value[index + key.length])) return index;
+  }
+  return -1;
+}
+
+function matchPrice(
+  id: string,
+  name: string,
+  prices: Iterable<readonly [string, ModelPriceRate]>,
+): ModelPriceRate | null {
+  let best: ModelPriceRate | null = null;
+  let bestLength = 0;
+  let bestRank = 0;
+  for (const [key, rate] of prices) {
+    const index = modelKeyIndex(id, key);
+    const rank = id === key ? 4 : index === 0 ? 3 : index > 0 ? 2 : modelKeyIndex(name, key) >= 0 ? 1 : 0;
+    if (rank === 0 || key.length < bestLength || (key.length === bestLength && rank <= bestRank)) continue;
+    best = rate;
+    bestLength = key.length;
+    bestRank = rank;
+  }
+  return best;
+}
+
+function normalizedOverrides(overrides?: Record<string, ModelPriceRate>): Map<string, ModelPriceRate> {
+  const prices = new Map<string, ModelPriceRate>();
+  for (const [rawKey, rate] of Object.entries(overrides ?? {})) {
+    const key = normalizeModelKey(rawKey);
+    if (key && isModelPriceRate(rate)) prices.set(key, rate);
+  }
+  return prices;
 }
 
 export class LocalModelsRegistry {
@@ -180,7 +258,7 @@ export class LocalModelsRegistry {
       // Commit cache version ONLY after read + parse succeed so transient errors retry.
       this.modelsCacheVer = ver;
     } catch {
-      // Never block or throw on transient read errors or corrupt local cache.
+      // Keep the last usable cache and retry this version on the next read.
     }
   }
 
@@ -221,8 +299,31 @@ export class LocalModelsRegistry {
 
   resolveModelMetadata(modelId?: string, displayName?: string): CachedModelMetadata | null {
     this.refreshModelsCache();
+    return this.findModelMetadata(modelId, displayName);
+  }
+
+  /** Resolve metadata and, when needed, pricing against the same model cache read. */
+  resolveForRender(
+    modelId?: string,
+    displayName?: string,
+    pricing?: { overrides: Record<string, ModelPriceRate>; nowMs: number },
+  ): { model: CachedModelMetadata | null; price: ModelPriceRate | null } {
+    if (!modelId && !displayName) return { model: null, price: null };
+    this.refreshModelsCache();
+    const model = this.findModelMetadata(modelId, displayName);
+    if (!pricing) return { model, price: null };
+
+    const id = typeof modelId === "string" ? normalizeModelKey(modelId) : "";
+    const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
+    const price = matchPrice(id, name, normalizedOverrides(pricing.overrides))
+      ?? matchPrice(id, name, this.externalPrices(pricing.nowMs))
+      ?? matchPrice(id, name, this.modelPrices());
+    return { model, price };
+  }
+
+  private findModelMetadata(modelId?: string, displayName?: string): CachedModelMetadata | null {
     for (const candidate of [modelId, displayName]) {
-      if (!candidate) continue;
+      if (typeof candidate !== "string" || !candidate) continue;
       const exact = this.cachedModels.get(normalizeModelKey(candidate));
       if (exact) return exact;
     }
@@ -234,28 +335,23 @@ export class LocalModelsRegistry {
     nowMs = Date.now(),
   ): Record<string, ModelPriceRate> {
     this.refreshModelsCache();
-    this.refreshExternalPrices();
-    const merged: Record<string, ModelPriceRate> = {};
+    return Object.fromEntries([
+      ...this.modelPrices(), ...this.externalPrices(nowMs), ...normalizedOverrides(userOverrides),
+    ]);
+  }
 
-    // 1. Lowest dynamic priority: pricing fields in models_cache.json (if ever supplied)
+  private *modelPrices(): IterableIterator<readonly [string, ModelPriceRate]> {
     for (const [key, meta] of this.cachedModels.entries()) {
-      if (meta.pricing) merged[key] = meta.pricing;
+      if (meta.pricing) yield [key, meta.pricing];
     }
+  }
 
-    // 2. External cometix-prices.json (evaluate date tiers dynamically at query time)
+  private *externalPrices(nowMs: number): IterableIterator<readonly [string, ModelPriceRate]> {
+    this.refreshExternalPrices();
     const todayKey = pricingDateKey(nowMs);
     for (const [key, tiers] of this.externalPriceTiers.entries()) {
       const active = tiers.find((t) => t.untilDate === null || todayKey < t.untilDate);
-      if (active) merged[key] = active.rate;
+      if (key && active) yield [key, active.rate];
     }
-
-    // 3. Highest priority: explicit user pricingOverrides (normalized so case variants overwrite!)
-    if (userOverrides) {
-      for (const [rawKey, rate] of Object.entries(userOverrides)) {
-        const norm = normalizeModelKey(rawKey);
-        if (norm) merged[norm] = rate;
-      }
-    }
-    return merged;
   }
 }

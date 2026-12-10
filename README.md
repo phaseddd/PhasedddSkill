@@ -4,6 +4,10 @@ My personal collection of open-source Claude Code & Codex CLI skills, output sty
 
 ## Skills
 
+### triad-orchestrate
+
+Cross-domain 3 → N multi-agent & multi-harness orchestration framework and hard-gate execution engine ("三生万物"). Built on a domain-agnostic tri-core kernel (5 system invariants × extensible N-dimensional problem state space × adaptive OODA control loop), 12 full-depth standard orchestration patterns with 2nd/3rd-order backfire guardrails, 3 → N scaling laws with anti-weak-link firewalls, and dual extension sockets (Socket A for domain physics & execution roster binding; Socket B for open pattern composition with 4 mandatory legality gates). Ships a zero-dependency Node.js CLI (`scripts/orchestrate.mjs`) that enforces physical 5-zone isolation, SHA-256 immutable versioned anchors, compiled `Visible`/`Blind` dispatch packets (`PACKET.md`), live no-stereotype harness telemetry (`roster.json`), and atomic native-modality human decision cards.
+
 ### council
 
 Multi-agent council debate system. Spawns independent AI agents with distinct personas who engage in real cross-talk debate on any topic. Designed for decisions, architecture choices, strategy discussions, or any complex topic where a single viewpoint is insufficient.

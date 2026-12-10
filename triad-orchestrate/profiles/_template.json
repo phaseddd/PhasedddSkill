@@ -1,0 +1,62 @@
+{
+  "$schema_note": "插口 A（领域物理与执行体生态挂载）空白标准契约模板。复制本文件为 profiles/<your-domain>.json 或在 init 时零样本内联声明，内核永不预装具体行业包。",
+  "profile_id": "template-blank",
+  "display_name": "空白领域挂载模板（请替换为你的目标领域名称）",
+  "domain_physics": {
+    "authoritative_state": {
+      "final_artifact_form": "定义本领域最终唯一权威态（SSOT）的具体形态",
+      "fidelity_ladder": [
+        "台阶 1：最低保真度可检验形态（用于 #1 最小闭环探针）",
+        "台阶 2：结构化中间态",
+        "台阶 3：最终权威态"
+      ],
+      "minimal_probe_definition": "最低成本且足以打穿最高真相源的探针切片定义"
+    },
+    "oracle_stack": {
+      "objective_checks": "可由确定性工具或刚性规则外化检验的底线清单",
+      "proxy_checks": "可由基准对照、盲测角色或评估维度筛查的代理判据",
+      "human_sovereign_modality": "人类主权裁决所必须依赖的原生可感知媒介（严禁纯二手文字盲签）",
+      "delayed_external_feedback": "是否存在交付后才浮现的延迟外部真相（无则填 none）"
+    },
+    "coupling_physics": {
+      "decomposable_parts": "具备可加性、可按边界契约无损切分并行的组成部分",
+      "holistic_gestalt_core": "具备强整体通感、严禁横向切分并行落笔的核心主干"
+    },
+    "irreversibility_boundary": {
+      "irreversible_actions": "一旦触发即对外生效或不可撤回的高危动作清单",
+      "staging_isolation_rule": "提案区与对外生效区的物理隔离与门禁要求"
+    },
+    "extra_axes": [
+      {
+        "axis_id": "可选：仅当通过合法升维判据（独立于现有4轴 + 实质改变拓扑选择）时填写",
+        "description": "该扩展轴刻画什么结构物理",
+        "topology_impact": "取值变化如何实质改变多 Agent 拓扑或隔离方式"
+      }
+    ]
+  },
+  "execution_environment": {
+    "isolation_mechanism": "说明当前环境如何物理落实 Visible/Blind 隔离（如独立会话仅读编译派单包）",
+    "default_timeout_minutes": 15,
+    "concurrency_notes": "并发上限、限流或长尾阻塞特性（显著时自动挂载扩展轴 latency_quota）",
+    "initial_roster": [
+      {
+        "id": "worker-a",
+        "kind": "agent",
+        "native_modalities": ["text"],
+        "notes": "不预设永久能力标签，运行中由动态遥测校准"
+      },
+      {
+        "id": "worker-b",
+        "kind": "agent",
+        "native_modalities": ["text"],
+        "notes": "不预设永久能力标签，运行中由动态遥测校准"
+      },
+      {
+        "id": "worker-c",
+        "kind": "agent",
+        "native_modalities": ["text"],
+        "notes": "不预设永久能力标签，运行中由动态遥测校准"
+      }
+    ]
+  }
+}

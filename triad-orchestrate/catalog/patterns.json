@@ -1,0 +1,331 @@
+{
+  "version": "1.0.0",
+  "combos": [
+    {
+      "id": "combo-a-holistic",
+      "name": "连招 A：高不确定 / 强整体通感主导型",
+      "when": "方向或体验基线未锁，且核心产出具备强整体通感（coupling=high）",
+      "sequence": ["02-blind-divergence", "01-vertical-probe", "06-single-integrator-hub", "10-clean-room-audit"]
+    },
+    {
+      "id": "combo-b-modular-scale",
+      "name": "连招 B：大规模低耦合交付型（3→N 线性提速）",
+      "when": "任务庞大但界面清晰可加（coupling=low/medium），追求高质量并行吞吐",
+      "sequence": ["01-vertical-probe", "11-multi-order-premortem", "05-contract-fork-join", "10-clean-room-audit", "12-differential-crosscheck"]
+    },
+    {
+      "id": "combo-c-emergent-blackboard",
+      "name": "连招 C：复杂开放演化 / 多专长动态协同型",
+      "when": "子问题非线性涌现、无法预画静态分片或流水线，需 3→N 弹性协作",
+      "sequence": ["08-partitioned-blackboard", "03-orthogonal-debate", "04-cold-start-escalation", "09-hedged-execution", "10-clean-room-audit"]
+    }
+  ],
+  "patterns": [
+    {
+      "id": "01-vertical-probe",
+      "number": 1,
+      "category": "A",
+      "category_name": "探索、破局与认知扩熵",
+      "name_zh": "最小闭环探针",
+      "name_en": "Minimum End-to-End Probe / Vertical Spike",
+      "playbook": "catalog/patterns/01-vertical-probe.md",
+      "bottleneck": "代理指标掩盖最高真相源，大规模并行铺开后封顶才发现方向跑偏、沉没成本爆炸",
+      "routing": {
+        "intents": ["explore", "converge"],
+        "oracles": ["sovereign", "delayed", "proxy"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["high-sunk", "irreversible"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "require_native_modality_if_sovereign": true
+      },
+      "backfire_summary": [
+        "二阶反噬（探针变烂尾原型）：把粗糙探针里的临时假设永久焊死进主干",
+        "必配护栏：显式声明阅后即焚或可演进边界，只验最高风险假设，不提前精细雕琢"
+      ]
+    },
+    {
+      "id": "02-blind-divergence",
+      "number": 2,
+      "category": "A",
+      "category_name": "探索、破局与认知扩熵",
+      "name_zh": "盲态并行发散与差异综合",
+      "name_en": "Blind Parallel Divergence & Synthesis",
+      "playbook": "catalog/patterns/02-blind-divergence.md",
+      "bottleneck": "同源锚定与过早坍缩——多执行体互相看到后迅速趋同于平庸方案，无法暴露真实思路差异",
+      "routing": {
+        "intents": ["explore"],
+        "oracles": ["sovereign", "proxy", "objective"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["low", "high-sunk"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "blind_sibling_proposals": true
+      },
+      "backfire_summary": [
+        "二阶反噬（Goodhart 代理扭曲 + 强行揉合出四不像）：偏斜指标选出畸形赢家，贪心拼接磨平锋芒",
+        "必配护栏：评判媒介对齐真相源；综合遵循选主干局部借魂；强制设硬时间盒"
+      ]
+    },
+    {
+      "id": "03-orthogonal-debate",
+      "number": 3,
+      "category": "A",
+      "category_name": "探索、破局与认知扩熵",
+      "name_zh": "结构化正交辩论",
+      "name_en": "Structured Orthogonal Debate",
+      "playbook": "catalog/patterns/03-orthogonal-debate.md",
+      "bottleneck": "高不可逆路线分叉前隐性张力被表面共识掩盖，单视角看不到深层价值冲突",
+      "routing": {
+        "intents": ["explore", "falsify"],
+        "oracles": ["sovereign", "proxy"],
+        "couplings": ["medium", "high"],
+        "costs": ["high-sunk", "irreversible"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "require_stop_condition": true
+      },
+      "backfire_summary": [
+        "二阶反噬（为反驳而制造伪分歧 + 立场极化）：进入收敛期还不叫停导致无意义内耗",
+        "必配护栏：限定方向拍板前使用，强制 2~3 轮有界收敛，产出清晰权衡矩阵而非强迫妥协"
+      ]
+    },
+    {
+      "id": "04-cold-start-escalation",
+      "number": 4,
+      "category": "A",
+      "category_name": "探索、破局与认知扩熵",
+      "name_zh": "冷启动隔离会诊",
+      "name_en": "Cold-Start Escalation / Isolated Consultation",
+      "playbook": "catalog/patterns/04-cold-start-escalation.md",
+      "bottleneck": "历史路径依赖与锚定传染——主链路连续受阻或试图用丑陋临时妥协硬绕",
+      "routing": {
+        "intents": ["unblock"],
+        "oracles": ["objective", "proxy", "sovereign", "delayed"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["low", "high-sunk", "irreversible"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "forbid_producer_trace": true
+      },
+      "backfire_summary": [
+        "二阶反噬（热转述导致锚定传染 + 滥用会诊）：打包喂入旧失败史会把外脑变成烂方案共犯",
+        "必配护栏：输入必须去推理史脱敏，只传原始锚点 + 最小客观死结事实，破局即退场"
+      ]
+    },
+    {
+      "id": "05-contract-fork-join",
+      "number": 5,
+      "category": "B",
+      "category_name": "规模推进与 3→N 协同",
+      "name_zh": "契约先行分片并行",
+      "name_en": "Contract-First Fork-Join",
+      "playbook": "catalog/patterns/05-contract-fork-join.md",
+      "bottleneck": "大规模可拆任务单兵串行吞吐低、长上下文注意力衰减",
+      "routing": {
+        "intents": ["converge"],
+        "oracles": ["objective", "proxy"],
+        "couplings": ["low", "medium"],
+        "costs": ["low", "high-sunk"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "single_commit_only": true,
+        "forbid_probation_commit": true
+      },
+      "backfire_summary": [
+        "二阶反噬（错误契约指数级放大）：前置契约有硬伤时 N 路高效拼出全局废品",
+        "三阶反噬（契约僵化不敢改）：分片为了过旧契约私自塞丑陋补丁",
+        "必配护栏：契约冻结前先探针/预审；允许子分片显式上抛契约变更，禁止私填 hack"
+      ]
+    },
+    {
+      "id": "06-single-integrator-hub",
+      "number": 6,
+      "category": "B",
+      "category_name": "规模推进与 3→N 协同",
+      "name_zh": "单一统稿主干 + 外围正交协同",
+      "name_en": "Single-Integrator Hub with Orthogonal Satellites",
+      "playbook": "catalog/patterns/06-single-integrator-hub.md",
+      "bottleneck": "强耦合整体通感产物横向切分必出割裂“缝合怪”，但仍需 3→N 异构算力提质",
+      "routing": {
+        "intents": ["converge"],
+        "oracles": ["sovereign", "proxy", "objective"],
+        "couplings": ["high", "medium"],
+        "costs": ["low", "high-sunk", "irreversible"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "single_commit_only": true,
+        "forbid_probation_commit": true
+      },
+      "backfire_summary": [
+        "二阶反噬（主干吞吐瓶颈与统稿者过滤偏置）：卫星散乱意见撑爆主笔上下文，或主笔悄悄吞掉尖锐批评",
+        "必配护栏：卫星输出压缩为结构化增量条目（位置+证据+严重级）；高优冲突禁止静默吞没"
+      ]
+    },
+    {
+      "id": "07-fidelity-pipeline",
+      "number": 7,
+      "category": "B",
+      "category_name": "规模推进与 3→N 协同",
+      "name_zh": "窄产物保真度递进流水线",
+      "name_en": "Artifact-Bounded Fidelity Pipeline",
+      "playbook": "catalog/patterns/07-fidelity-pipeline.md",
+      "bottleneck": "跨阶段认知需求差异大且直接高保真硬冲返工代价高，长对话过程噪音严重稀释注意力",
+      "routing": {
+        "intents": ["converge"],
+        "oracles": ["objective", "proxy", "sovereign"],
+        "couplings": ["medium", "high"],
+        "costs": ["high-sunk", "irreversible"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "forbid_probation_sole_upstream": true
+      },
+      "backfire_summary": [
+        "二阶反噬（传话游戏 / 多跳上下文洗白）：每多一跳原始意图衰减一次，局部妥协被层层加固成既定事实",
+        "必配护栏：串联深度封顶 ≤3~4 跳；每棒硬挂载未改写原始锚点；关键跃迁前插真相源门控"
+      ]
+    },
+    {
+      "id": "08-partitioned-blackboard",
+      "number": 8,
+      "category": "B",
+      "category_name": "规模推进与 3→N 协同",
+      "name_zh": "分区黑板架构",
+      "name_en": "Partitioned Blackboard Architecture",
+      "playbook": "catalog/patterns/08-partitioned-blackboard.md",
+      "bottleneck": "3→N 非线性复杂开放任务无法预画静态契约或流水线，点对点通信呈 O(N²) 爆炸",
+      "routing": {
+        "intents": ["explore", "converge"],
+        "oracles": ["objective", "proxy", "sovereign", "delayed"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["low", "high-sunk"],
+        "extra_axes": ["volatility"]
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "single_commit_only": true
+      },
+      "backfire_summary": [
+        "二阶反噬（黑板膨胀与策展税）：过期假设只进不出，黑板自身沦为新噪音沼泽",
+        "三阶反噬（无人认领死角与撞车）：多路抢软柿子、回避硬骨头",
+        "必配护栏：每拍 OODA 执行 curate 归档陈旧提案；开放队列实行显式认领锁与主控强指派"
+      ]
+    },
+    {
+      "id": "09-hedged-execution",
+      "number": 9,
+      "category": "B",
+      "category_name": "规模推进与 3→N 协同",
+      "name_zh": "对冲与推测执行",
+      "name_en": "Hedged & Speculative Execution",
+      "playbook": "catalog/patterns/09-hedged-execution.md",
+      "bottleneck": "关键路径节点存在长尾卡死、配额限流或高风险悬崖，单点阻塞拖垮全局进度",
+      "routing": {
+        "intents": ["converge", "explore"],
+        "oracles": ["objective", "proxy", "sovereign"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["low", "high-sunk"],
+        "extra_axes": ["latency_quota"]
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "blind_sibling_proposals": true
+      },
+      "backfire_summary": [
+        "二阶反噬（过早降级偏置 + 算力浪费）：保守快路径总是抢先返回掐死高上限慢路径，质量静默平庸化",
+        "必配护栏：仅叠加在关键路径阻塞点；绑定最低质量门槛 + 主路径软时间窗"
+      ]
+    },
+    {
+      "id": "10-clean-room-audit",
+      "number": 10,
+      "category": "C",
+      "category_name": "制衡、证伪与风控",
+      "name_zh": "洁净室独立证伪与正交多维审计",
+      "name_en": "Clean-Room Falsification & Orthogonal Audit",
+      "playbook": "catalog/patterns/10-clean-room-audit.md",
+      "bottleneck": "上下文洗白与三权同考一张错卷——校验者读了作者辩解或主控总结后合谋背书",
+      "routing": {
+        "intents": ["falsify"],
+        "oracles": ["objective", "proxy", "sovereign"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["low", "high-sunk", "irreversible"],
+        "extra_axes": ["privilege"]
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "forbid_producer_trace": true,
+        "blind_sibling_proposals": true,
+        "audit_severity_tiers": true
+      },
+      "backfire_summary": [
+        "二阶反噬（锚点滞后误杀 + 无分级吹毛求疵）：旧锚点把合法目标演进当偏离痛批；主观微瑕把灵气改废",
+        "必配护栏：目标演进必须立刻 revise-anchor 刷新锚点；强制三级缺陷分类输出"
+      ]
+    },
+    {
+      "id": "11-multi-order-premortem",
+      "number": 11,
+      "category": "C",
+      "category_name": "制衡、证伪与风控",
+      "name_zh": "事前验尸与二三阶红队推演",
+      "name_en": "Multi-Order Pre-Mortem / Red Teaming",
+      "playbook": "catalog/patterns/11-multi-order-premortem.md",
+      "bottleneck": "局部最优决策引发二阶下游污染与三阶退出锁死，事后返工代价灾难性放大",
+      "routing": {
+        "intents": ["falsify", "explore"],
+        "oracles": ["proxy", "sovereign", "delayed"],
+        "couplings": ["medium", "high"],
+        "costs": ["high-sunk", "irreversible"],
+        "extra_axes": ["volatility"]
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "require_stop_condition": true
+      },
+      "backfire_summary": [
+        "二阶反噬（分析瘫痪 / 虚无否决机器）：红队无约束罗列假设性灾难导致永远不敢动工",
+        "必配护栏：红队每提一条高危风险必须附带可观测预警信号 + 最低成本缓解措施或退出阈值"
+      ]
+    },
+    {
+      "id": "12-differential-crosscheck",
+      "number": 12,
+      "category": "C",
+      "category_name": "制衡、证伪与风控",
+      "name_zh": "异构差分交叉比对",
+      "name_en": "Heterogeneous Differential Cross-Check",
+      "playbook": "catalog/patterns/12-differential-crosscheck.md",
+      "bottleneck": "核心 10% 极低容错决策或高危边界逻辑存在单模型隐蔽盲区，一旦出错全局崩盘",
+      "routing": {
+        "intents": ["falsify"],
+        "oracles": ["objective", "proxy"],
+        "couplings": ["low", "medium", "high"],
+        "costs": ["high-sunk", "irreversible"],
+        "extra_axes": []
+      },
+      "lint_policies": {
+        "require_anchor": true,
+        "blind_sibling_proposals": true
+      },
+      "backfire_summary": [
+        "二阶反噬（共同训练盲区导致一致犯错 + 算力铺张）：多模型一致不等于外部真相；铺满常规 90% 浪费 2~3 倍预算",
+        "必配护栏：严格限定核心 10% 高危高杠杆节点；事实分歧必须由一手实证裁决，绝不少数服从多数投票"
+      ]
+    }
+  ]
+}

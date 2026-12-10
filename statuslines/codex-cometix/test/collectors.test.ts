@@ -548,6 +548,7 @@ class GitShim {
         await waitFor(() => git.get(cwd)?.isRepo === true);
         const snap = git.get(cwd);
         assert.equal(snap?.worktree, true);
+        assert.equal(snap?.repoName, "repo");
         assert.equal(snap?.added, 4);
         assert.equal(snap?.deleted, 1);
         const log = readFileSync(logPath, "utf8");

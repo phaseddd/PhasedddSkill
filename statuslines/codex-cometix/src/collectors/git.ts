@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { GitSnapshot } from "../protocol/types.js";
 
@@ -56,6 +56,18 @@ export function parseGitShortStat(stdout: string): ShortStat {
     added: Number(/(\d+) insertions?\(\+\)/.exec(stdout)?.[1] ?? 0),
     deleted: Number(/(\d+) deletions?\(-\)/.exec(stdout)?.[1] ?? 0),
   };
+}
+
+export function deriveRepoName(commonDir: string): string | undefined {
+  const cleaned = commonDir.replace(/[\\/]+$/, "");
+  if (!cleaned) return undefined;
+  const leaf = basename(cleaned);
+  if (leaf.toLowerCase() === ".git") {
+    const parent = basename(dirname(cleaned));
+    return parent || undefined;
+  }
+  const stripped = leaf.replace(/\.git$/i, "");
+  return stripped || undefined;
 }
 
 interface CacheEntry {
@@ -137,17 +149,32 @@ export class GitCollector {
       const stdout = await run("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z");
       const status = parseGitPorcelainV2(stdout);
       // A refresh owns one slot and runs at most one Git command at a time.
-      const worktree = await run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
+      const repoInfo = await run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
         const [gitDir, commonDir] = paths.trimEnd().split(/\r?\n/);
-        return Boolean(gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir));
-      }).catch(() => entry.snapshot?.worktree ?? false);
+        const resolvedGitDir = gitDir ? resolve(cwd, gitDir) : "";
+        const resolvedCommonDir = commonDir ? resolve(cwd, commonDir) : "";
+        return {
+          worktree: Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir),
+          repoName: resolvedCommonDir ? deriveRepoName(resolvedCommonDir) : undefined,
+        };
+      }).catch(() => ({
+        worktree: entry.snapshot?.worktree ?? false,
+        repoName: entry.snapshot?.repoName,
+      }));
       if (signal.aborted) return;
       const previous = entry.snapshot;
       const sameBranch = previous?.isRepo && previous.branch === status.branch && previous.detached === status.detached;
       const changes = await this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status)
         .catch(() => sameBranch ? { added: previous.added, deleted: previous.deleted } : { added: 0, deleted: 0 });
       if (!signal.aborted) {
-        entry.snapshot = { isRepo: true, ...status, ...changes, worktree, updatedAt: clock() };
+        entry.snapshot = {
+          isRepo: true,
+          ...status,
+          ...changes,
+          worktree: repoInfo.worktree,
+          repoName: repoInfo.repoName,
+          updatedAt: clock(),
+        };
       }
     } catch (error) {
       const failure = error as NodeJS.ErrnoException & { stderr?: string };

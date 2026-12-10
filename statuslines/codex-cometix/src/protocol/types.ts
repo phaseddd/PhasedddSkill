@@ -839,6 +839,8 @@ export interface GitSnapshot {
   added: number;
   deleted: number;
   worktree: boolean;
+  /** Parent repository name derived from `git-common-dir` (especially useful inside linked worktrees). */
+  repoName?: string;
   updatedAt: number;
 }
 

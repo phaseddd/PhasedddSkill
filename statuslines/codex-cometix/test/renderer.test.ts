@@ -263,7 +263,14 @@ describe("renderer contracts", () => {
     assert.match(plain(auto), /AUTO/);
   });
 
-  it("dedupes a worktree directory that matches the branch and still marks untracked repos dirty", () => {
+  it("shows parent repoName when worktree folder mirrors branch, dedupes when repoName is absent, and marks untracked repos dirty", () => {
+    const withProject = plain(renderStatusline(rc({
+      state: baseState("0.175.0", "D:/worktrees/PhasedddSkill/refactor-cometix-v2"),
+      git: git({ branch: "refactor/cometix-v2", worktree: true, repoName: "PhasedddSkill", dirty: false, staged: false, untracked: true, added: 0, deleted: 0 }),
+    })));
+    assert.equal(withProject.includes("\u{f024b} PhasedddSkill"), true);
+    assert.equal(withProject.includes("refactor/cometix-v2*"), true);
+
     const hidden = dumped(renderStatusline(rc({
       state: baseState("0.175.0", "D:/wt/feature-x"),
       git: git({ branch: "feature-x", dirty: false, staged: false, untracked: true, added: 0, deleted: 0 }),

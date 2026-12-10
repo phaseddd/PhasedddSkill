@@ -320,17 +320,26 @@ function projectDirectory(ctx: RenderContext, compact: boolean): Metric | null {
   if (!ctx.config.modules.dir) return null;
   const cwd = ctx.state.thread?.workspace.cwd;
   if (!cwd) return null;
-  // Auto-deduplicate ONLY linked worktrees whose directory basename matches git branch name.
+  const norm = cwd.replace(/[\\/]+$/, "");
+  let base = cleanText(norm.split(/[\\/]/).at(-1) || norm);
+
+  // In a linked worktree whose folder name mirrors the git branch (e.g.
+  // D:/worktrees/PhasedddSkill/refactor-cometix-v2 on branch refactor/cometix-v2),
+  // show the parent repository's project name (`PhasedddSkill`) instead of dropping the project!
   if (
     ctx.config.modules.git &&
     ctx.git?.isRepo &&
     ctx.git.worktree &&
     isRedundantWorktreeDir(cwd, ctx.git.branch)
   ) {
-    return null;
+    const repo = cleanText(ctx.git.repoName);
+    if (repo && !isRedundantWorktreeDir(repo, ctx.git.branch)) {
+      base = repo;
+    } else {
+      return null;
+    }
   }
-  const norm = cwd.replace(/[\\/]+$/, "");
-  const base = cleanText(norm.split(/[\\/]/).at(-1) || norm);
+
   if (!base) return null;
   const ascii = ctx.config.glyphs === "ascii";
   const glyphs = getGlyphs(ctx.config.glyphs);

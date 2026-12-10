@@ -812,7 +812,7 @@ var ConfigLoader = class {
 
 // src/collectors/git.ts
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
 var MAX_CACHED_CWDS = 64;
@@ -871,6 +871,17 @@ function parseGitShortStat(stdout) {
     added: Number(/(\d+) insertions?\(\+\)/.exec(stdout)?.[1] ?? 0),
     deleted: Number(/(\d+) deletions?\(-\)/.exec(stdout)?.[1] ?? 0)
   };
+}
+function deriveRepoName(commonDir) {
+  const cleaned = commonDir.replace(/[\\/]+$/, "");
+  if (!cleaned) return void 0;
+  const leaf = basename(cleaned);
+  if (leaf.toLowerCase() === ".git") {
+    const parent = basename(dirname(cleaned));
+    return parent || void 0;
+  }
+  const stripped = leaf.replace(/\.git$/i, "");
+  return stripped || void 0;
 }
 var GitCollector = class {
   entries = /* @__PURE__ */ new Map();
@@ -937,16 +948,31 @@ var GitCollector = class {
       if (signal.aborted) return;
       const stdout = await run("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z");
       const status = parseGitPorcelainV2(stdout);
-      const worktree = await run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
+      const repoInfo = await run("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").then((paths) => {
         const [gitDir, commonDir] = paths.trimEnd().split(/\r?\n/);
-        return Boolean(gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir));
-      }).catch(() => entry.snapshot?.worktree ?? false);
+        const resolvedGitDir = gitDir ? resolve(cwd, gitDir) : "";
+        const resolvedCommonDir = commonDir ? resolve(cwd, commonDir) : "";
+        return {
+          worktree: Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir),
+          repoName: resolvedCommonDir ? deriveRepoName(resolvedCommonDir) : void 0
+        };
+      }).catch(() => ({
+        worktree: entry.snapshot?.worktree ?? false,
+        repoName: entry.snapshot?.repoName
+      }));
       if (signal.aborted) return;
       const previous = entry.snapshot;
       const sameBranch = previous?.isRepo && previous.branch === status.branch && previous.detached === status.detached;
       const changes = await this.collectChanges(run, stdout.includes("# branch.oid (initial)"), status).catch(() => sameBranch ? { added: previous.added, deleted: previous.deleted } : { added: 0, deleted: 0 });
       if (!signal.aborted) {
-        entry.snapshot = { isRepo: true, ...status, ...changes, worktree, updatedAt: clock() };
+        entry.snapshot = {
+          isRepo: true,
+          ...status,
+          ...changes,
+          worktree: repoInfo.worktree,
+          repoName: repoInfo.repoName,
+          updatedAt: clock()
+        };
       }
     } catch (error2) {
       const failure = error2;
@@ -981,7 +1007,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync as readFileSync3, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename, dirname, join as join3, resolve as resolve2 } from "node:path";
+import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
 var RESET_EPSILON = 1e-6;
 var WRITE_DELAY_MS = 150;
 var REFRESH_INTERVAL_MS = 4e3;
@@ -1146,9 +1172,9 @@ var CostLedger = class {
   lastDiskRead = Date.now();
   constructor(filePath) {
     this.filePath = resolve2(filePath ?? getLedgerPath());
-    this.directory = dirname(this.filePath);
+    this.directory = dirname2(this.filePath);
     this.lockPath = `${this.filePath}.lock`;
-    this.pendingPrefix = `${basename(this.filePath)}.`;
+    this.pendingPrefix = `${basename2(this.filePath)}.`;
     if (filePath === void 0 && !process.env.CODEX_COMETIX_LEDGER) {
       const legacy = join3(this.directory, "cometix-ledger.json");
       if (existsSync(legacy)) this.legacyImportPath = legacy;
@@ -3106,11 +3132,16 @@ function projectDirectory(ctx, compact) {
   if (!ctx.config.modules.dir) return null;
   const cwd = ctx.state.thread?.workspace.cwd;
   if (!cwd) return null;
-  if (ctx.config.modules.git && ctx.git?.isRepo && ctx.git.worktree && isRedundantWorktreeDir(cwd, ctx.git.branch)) {
-    return null;
-  }
   const norm = cwd.replace(/[\\/]+$/, "");
-  const base = cleanText(norm.split(/[\\/]/).at(-1) || norm);
+  let base = cleanText(norm.split(/[\\/]/).at(-1) || norm);
+  if (ctx.config.modules.git && ctx.git?.isRepo && ctx.git.worktree && isRedundantWorktreeDir(cwd, ctx.git.branch)) {
+    const repo = cleanText(ctx.git.repoName);
+    if (repo && !isRedundantWorktreeDir(repo, ctx.git.branch)) {
+      base = repo;
+    } else {
+      return null;
+    }
+  }
   if (!base) return null;
   const ascii = ctx.config.glyphs === "ascii";
   const glyphs = getGlyphs(ctx.config.glyphs);
@@ -4234,7 +4265,7 @@ async function runPreview(baseConfig, options = {}) {
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { mkdirSync as mkdirSync2, readFileSync as readFileSync4, realpathSync, renameSync as renameSync2, statSync as statSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { dirname as dirname2, join as join4, resolve as resolve3 } from "node:path";
+import { dirname as dirname3, join as join4, resolve as resolve3 } from "node:path";
 var PROVIDER = ["tui", "status_line_provider"];
 var HTTP_ONLY_FIELDS = [
   "url",
@@ -4554,7 +4585,7 @@ function writeConfig(filePath, content) {
   } catch (error2) {
     if (error2.code !== "ENOENT") throw error2;
   }
-  mkdirSync2(dirname2(target), { recursive: true });
+  mkdirSync2(dirname3(target), { recursive: true });
   const temporary = `${target}.${process.pid}-${randomUUID2()}.tmp`;
   try {
     writeFileSync2(temporary, content, { encoding: "utf8", flag: "wx", mode });

@@ -523,6 +523,9 @@ function getCodexModelsCachePath() {
 function getExternalPricesPath() {
   return process.env.CODEX_COMETIX_PRICES || join(codexHomeDir(), "cometix-prices.json");
 }
+function getSyncedPricesPath() {
+  return process.env.CODEX_COMETIX_PRICES_CACHE || join(codexHomeDir(), "cometix-prices-cache.json");
+}
 function isModelKeyBoundary(ch) {
   return ch === void 0 || ch === "-" || ch === ".";
 }
@@ -558,13 +561,15 @@ function normalizedOverrides(overrides) {
 var LocalModelsRegistry = class {
   modelsCachePath;
   externalPricesPath;
+  syncedPricesPath;
   modelsCacheVer;
-  externalPricesVer;
   cachedModels = /* @__PURE__ */ new Map();
-  externalPriceTiers = /* @__PURE__ */ new Map();
+  externalCache = { ver: void 0, tiers: /* @__PURE__ */ new Map() };
+  syncedCache = { ver: void 0, tiers: /* @__PURE__ */ new Map() };
   constructor(options = {}) {
     this.modelsCachePath = options.modelsCachePath;
     this.externalPricesPath = options.externalPricesPath;
+    this.syncedPricesPath = options.syncedPricesPath !== void 0 ? options.syncedPricesPath : options.externalPricesPath !== void 0 ? null : void 0;
   }
   resolveModelsPath() {
     return this.modelsCachePath ?? getCodexModelsCachePath();
@@ -572,16 +577,20 @@ var LocalModelsRegistry = class {
   resolvePricesPath() {
     return this.externalPricesPath ?? getExternalPricesPath();
   }
+  resolveSyncedPricesPath() {
+    if (this.syncedPricesPath === null) return null;
+    return this.syncedPricesPath ?? getSyncedPricesPath();
+  }
   refreshModelsCache() {
     const filePath = this.resolveModelsPath();
     try {
-      const stat2 = statSync(filePath, { bigint: true, throwIfNoEntry: false });
-      if (!stat2?.isFile()) {
+      const stat3 = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (!stat3?.isFile()) {
         this.modelsCacheVer = void 0;
         this.cachedModels.clear();
         return;
       }
-      const ver = `${filePath}:${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
+      const ver = `${filePath}:${stat3.mtimeNs}/${stat3.ctimeNs}/${stat3.ino}/${stat3.size}`;
       if (ver === this.modelsCacheVer) return;
       const parsed = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
       const next = /* @__PURE__ */ new Map();
@@ -613,17 +622,21 @@ var LocalModelsRegistry = class {
     } catch {
     }
   }
-  refreshExternalPrices() {
-    const filePath = this.resolvePricesPath();
+  refreshPriceTiersFile(filePath, cache) {
+    if (!filePath) {
+      cache.ver = void 0;
+      cache.tiers.clear();
+      return;
+    }
     try {
-      const stat2 = statSync(filePath, { bigint: true, throwIfNoEntry: false });
-      if (!stat2?.isFile()) {
-        this.externalPricesVer = void 0;
-        this.externalPriceTiers.clear();
+      const stat3 = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (!stat3?.isFile()) {
+        cache.ver = void 0;
+        cache.tiers.clear();
         return;
       }
-      const ver = `${filePath}:${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
-      if (ver === this.externalPricesVer) return;
+      const ver = `${filePath}:${stat3.mtimeNs}/${stat3.ctimeNs}/${stat3.ino}/${stat3.size}`;
+      if (ver === cache.ver) return;
       const parsed = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
       const sourceMap = parsed && typeof parsed.models === "object" && parsed.models !== null && !Array.isArray(parsed.models) ? parsed.models : parsed;
       const next = /* @__PURE__ */ new Map();
@@ -633,8 +646,8 @@ var LocalModelsRegistry = class {
           next.set(normalizeModelKey(key), tiers);
         }
       }
-      this.externalPriceTiers = next;
-      this.externalPricesVer = ver;
+      cache.tiers = next;
+      cache.ver = ver;
     } catch {
     }
   }
@@ -650,7 +663,7 @@ var LocalModelsRegistry = class {
     if (!pricing) return { model, price: null };
     const id = typeof modelId === "string" ? normalizeModelKey(modelId) : "";
     const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
-    const price = matchPrice(id, name, normalizedOverrides(pricing.overrides)) ?? matchPrice(id, name, this.externalPrices(pricing.nowMs)) ?? matchPrice(id, name, this.modelPrices());
+    const price = matchPrice(id, name, normalizedOverrides(pricing.overrides)) ?? matchPrice(id, name, this.externalPrices(pricing.nowMs)) ?? matchPrice(id, name, this.syncedPrices(pricing.nowMs)) ?? matchPrice(id, name, this.modelPrices());
     return { model, price };
   }
   findModelMetadata(modelId, displayName) {
@@ -665,6 +678,7 @@ var LocalModelsRegistry = class {
     this.refreshModelsCache();
     return Object.fromEntries([
       ...this.modelPrices(),
+      ...this.syncedPrices(nowMs),
       ...this.externalPrices(nowMs),
       ...normalizedOverrides(userOverrides)
     ]);
@@ -674,13 +688,19 @@ var LocalModelsRegistry = class {
       if (meta.pricing) yield [key, meta.pricing];
     }
   }
-  *externalPrices(nowMs) {
-    this.refreshExternalPrices();
+  *tiersAsPrices(filePath, cache, nowMs) {
+    this.refreshPriceTiersFile(filePath, cache);
     const todayKey = pricingDateKey(nowMs);
-    for (const [key, tiers] of this.externalPriceTiers.entries()) {
+    for (const [key, tiers] of cache.tiers.entries()) {
       const active = tiers.find((t) => t.untilDate === null || todayKey < t.untilDate);
       if (key && active) yield [key, active.rate];
     }
+  }
+  externalPrices(nowMs) {
+    return this.tiersAsPrices(this.resolvePricesPath(), this.externalCache, nowMs);
+  }
+  syncedPrices(nowMs) {
+    return this.tiersAsPrices(this.resolveSyncedPricesPath(), this.syncedCache, nowMs);
   }
 };
 
@@ -721,6 +741,7 @@ var DEFAULT_CONFIG = Object.freeze({
   barWidth: 8,
   quotaBarWidth: 6,
   eggLink: null,
+  autoSyncPrices: true,
   modules: Object.freeze({
     runState: true,
     permissions: true,
@@ -778,6 +799,7 @@ function normalizeConfig(raw) {
     barWidth: width(config.barWidth, DEFAULT_CONFIG.barWidth),
     quotaBarWidth: width(config.quotaBarWidth, DEFAULT_CONFIG.quotaBarWidth),
     eggLink: normalizeEggLink(config.eggLink),
+    autoSyncPrices: typeof config.autoSyncPrices === "boolean" ? config.autoSyncPrices : DEFAULT_CONFIG.autoSyncPrices,
     modules,
     pricingOverrides: Object.fromEntries(overrides)
   };
@@ -791,9 +813,9 @@ var ConfigLoader = class {
   }
   get() {
     try {
-      const stat2 = statSync2(this.filePath, { bigint: true, throwIfNoEntry: false });
-      if (stat2?.isFile()) {
-        const version = `${stat2.mtimeNs}/${stat2.ctimeNs}/${stat2.ino}/${stat2.size}`;
+      const stat3 = statSync2(this.filePath, { bigint: true, throwIfNoEntry: false });
+      if (stat3?.isFile()) {
+        const version = `${stat3.mtimeNs}/${stat3.ctimeNs}/${stat3.ino}/${stat3.size}`;
         if (version !== this.fileVersion) {
           const json = readFileSync2(this.filePath, "utf8").replace(/^\uFEFF/, "");
           this.config = normalizeConfig(JSON.parse(json));
@@ -1597,6 +1619,327 @@ var CostLedger = class {
   }
 };
 
+// src/collectors/price-sync.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { statSync as statSync3 } from "node:fs";
+import { mkdir as mkdir2, rename as rename2, stat as stat2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import { dirname as dirname3 } from "node:path";
+var MODELS_DEV_URL = "https://models.dev/api.json";
+var LITELLM_PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+var DEFAULT_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1e3;
+var DEFAULT_RETRY_MS = 30 * 60 * 1e3;
+var DEFAULT_TIMEOUT_MS = 1e4;
+var DEFAULT_MIN_MODELS = 10;
+var MAX_RATE_PER_MILLION = 1e4;
+var CLOCK_SKEW_TOLERANCE_MS = 6e4;
+var CANONICAL_MODELS_DEV_PROVIDERS = [
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "xai",
+  "mistral",
+  "moonshotai",
+  "zhipuai",
+  "minimax",
+  "alibaba"
+];
+var LITELLM_CANONICAL_PREFIXES = [
+  "openai/",
+  "anthropic/",
+  "gemini/",
+  "deepseek/",
+  "xai/",
+  "mistral/",
+  "moonshot/",
+  "zhipuai/",
+  "minimax/",
+  "dashscope/"
+];
+var LITELLM_BARE_MODEL_RE = /^(?:gpt-|o[134](?:-|$)|chatgpt-|codex(?:-|$)|claude-|gemini-|deepseek-|grok-|mistral-|ministral-|magistral-|kimi-|glm-|minimax-|qwen)/i;
+function isPlainObject2(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function validRate(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_RATE_PER_MILLION;
+}
+function roundRate(value) {
+  return Math.round(value * 1e6) / 1e6;
+}
+function sanitizeKey(raw) {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned || /:(?:batch|free|extended)$/i.test(cleaned) || cleaned.includes("@")) return "";
+  return cleaned;
+}
+function buildCompactEntry(input, output, cacheRead, cacheWrite) {
+  if (!validRate(input) || !validRate(output)) return void 0;
+  if (input === 0 && output === 0) return void 0;
+  const cache = validRate(cacheRead) ? cacheRead : input;
+  const entry = {
+    in: roundRate(input),
+    cache: roundRate(cache),
+    out: roundRate(output)
+  };
+  if (validRate(cacheWrite)) {
+    entry.cw = roundRate(cacheWrite);
+  }
+  return entry;
+}
+function parseModelsDevPrices(raw) {
+  if (!isPlainObject2(raw)) return {};
+  const out = {};
+  for (const providerId of CANONICAL_MODELS_DEV_PROVIDERS) {
+    const provider = raw[providerId];
+    if (!isPlainObject2(provider) || !isPlainObject2(provider.models)) continue;
+    for (const [rawModelKey, modelVal] of Object.entries(provider.models)) {
+      if (!isPlainObject2(modelVal) || !isPlainObject2(modelVal.cost)) continue;
+      const rawId = typeof modelVal.id === "string" && modelVal.id.trim() ? modelVal.id : rawModelKey;
+      const stripped = rawId.replace(/^[a-z0-9_-]+\//i, "");
+      const key = sanitizeKey(stripped);
+      if (!key || out[key]) continue;
+      const cost = modelVal.cost;
+      const entry = buildCompactEntry(cost.input, cost.output, cost.cache_read, cost.cache_write);
+      if (entry) out[key] = entry;
+    }
+  }
+  return out;
+}
+function parseLiteLlmPrices(raw) {
+  if (!isPlainObject2(raw)) return {};
+  const out = {};
+  const toPerMillion = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value * 1e6 : void 0;
+  const tryRecord = (key, entryVal) => {
+    if (!key || out[key] || !isPlainObject2(entryVal)) return;
+    const mode = entryVal.mode;
+    if (mode !== void 0 && mode !== "chat" && mode !== "responses") return;
+    const entry = buildCompactEntry(
+      toPerMillion(entryVal.input_cost_per_token),
+      toPerMillion(entryVal.output_cost_per_token),
+      toPerMillion(entryVal.cache_read_input_token_cost),
+      toPerMillion(entryVal.cache_creation_input_token_cost)
+    );
+    if (entry) out[key] = entry;
+  };
+  for (const [rawKey, entryVal] of Object.entries(raw)) {
+    if (rawKey.includes("/")) continue;
+    const key = sanitizeKey(rawKey);
+    if (key && LITELLM_BARE_MODEL_RE.test(key)) {
+      tryRecord(key, entryVal);
+    }
+  }
+  for (const [rawKey, entryVal] of Object.entries(raw)) {
+    const lower = rawKey.trim().toLowerCase();
+    const matchedPrefix = LITELLM_CANONICAL_PREFIXES.find((prefix) => lower.startsWith(prefix));
+    if (!matchedPrefix) continue;
+    const key = sanitizeKey(lower.slice(matchedPrefix.length));
+    if (key && !key.includes("/")) {
+      tryRecord(key, entryVal);
+    }
+  }
+  return out;
+}
+async function atomicWriteJson(filePath, payload) {
+  await mkdir2(dirname3(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}-${randomUUID2()}.tmp`;
+  try {
+    await writeFile2(tempPath, payload, { encoding: "utf8", flag: "wx", mode: 384 });
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename2(tempPath, filePath);
+        return;
+      } catch (error2) {
+        const code = error2?.code;
+        if (attempt >= 2 || code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") {
+          throw error2;
+        }
+        await new Promise((resolve4) => setTimeout(resolve4, 40 * (attempt + 1)));
+      }
+    }
+  } catch (error2) {
+    await unlink2(tempPath).catch(() => {
+    });
+    throw error2;
+  }
+}
+var PriceSyncer = class {
+  cachePathOption;
+  intervalMs;
+  retryMs;
+  timeoutMs;
+  minModels;
+  modelsDevUrl;
+  litellmUrl;
+  fetchImpl;
+  inFlight = false;
+  nextCheckAt = 0;
+  controller;
+  disposed = false;
+  constructor(options = {}) {
+    this.cachePathOption = options.cachePath;
+    this.intervalMs = options.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
+    this.retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.minModels = options.minModels ?? DEFAULT_MIN_MODELS;
+    this.modelsDevUrl = options.modelsDevUrl ?? MODELS_DEV_URL;
+    this.litellmUrl = options.litellmUrl ?? LITELLM_PRICES_URL;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+  resolveCachePath() {
+    return this.cachePathOption ?? getSyncedPricesPath();
+  }
+  /**
+   * Non-blocking SWR hook called from the 1s statusline poll.
+   * Never blocks rendering and coordinates across peer processes via cache file mtime.
+   */
+  maybeSync(config, nowMs = Date.now()) {
+    if (!config.autoSyncPrices || this.disposed || this.inFlight || nowMs < this.nextCheckAt) return;
+    const cachePath = this.resolveCachePath();
+    try {
+      const info = statSync3(cachePath, { throwIfNoEntry: false });
+      if (info?.isFile()) {
+        const ageMs = nowMs - info.mtimeMs;
+        if (ageMs >= -CLOCK_SKEW_TOLERANCE_MS && ageMs < this.intervalMs) {
+          this.nextCheckAt = info.mtimeMs + this.intervalMs;
+          return;
+        }
+      }
+    } catch {
+    }
+    this.inFlight = true;
+    const startedRealMs = Date.now();
+    const clock = () => nowMs + Math.max(0, Date.now() - startedRealMs);
+    setImmediate(() => {
+      void this.runBackgroundSync(clock);
+    });
+  }
+  async syncNow(options = {}) {
+    const cachePath = this.resolveCachePath();
+    const nowMs = options.nowMs ?? Date.now();
+    if (!options.force) {
+      try {
+        const info = await stat2(cachePath);
+        if (info.isFile()) {
+          const ageMs = nowMs - info.mtimeMs;
+          if (ageMs >= -CLOCK_SKEW_TOLERANCE_MS && ageMs < this.intervalMs) {
+            this.nextCheckAt = info.mtimeMs + this.intervalMs;
+            return { ok: true, skipped: true, cachePath };
+          }
+        }
+      } catch {
+      }
+    }
+    const controller = new AbortController();
+    this.controller = controller;
+    const errors = [];
+    try {
+      const primary = await this.fetchAndParse(
+        "models.dev",
+        this.modelsDevUrl,
+        parseModelsDevPrices,
+        controller.signal
+      );
+      if (primary.models) {
+        return await this.persistResult(cachePath, "models.dev", primary.models, nowMs);
+      }
+      if (primary.error) errors.push(primary.error);
+      if (this.disposed || controller.signal.aborted) {
+        return { ok: false, cachePath, error: "Aborted" };
+      }
+      const fallback = await this.fetchAndParse(
+        "litellm",
+        this.litellmUrl,
+        parseLiteLlmPrices,
+        controller.signal
+      );
+      if (fallback.models) {
+        return await this.persistResult(cachePath, "litellm", fallback.models, nowMs);
+      }
+      if (fallback.error) errors.push(fallback.error);
+      this.nextCheckAt = nowMs + this.retryMs;
+      return { ok: false, cachePath, error: errors.join("; ") || "All price sources failed" };
+    } finally {
+      if (this.controller === controller) this.controller = void 0;
+    }
+  }
+  dispose() {
+    this.disposed = true;
+    this.controller?.abort();
+    this.controller = void 0;
+  }
+  async runBackgroundSync(clock) {
+    try {
+      if (this.disposed) return;
+      const result = await this.syncNow({ force: false, nowMs: clock() });
+      if (!result.ok) {
+        this.nextCheckAt = clock() + this.retryMs;
+      }
+    } catch {
+      this.nextCheckAt = clock() + this.retryMs;
+    } finally {
+      this.inFlight = false;
+    }
+  }
+  async fetchAndParse(label, url, parser, parentSignal) {
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(), this.timeoutMs);
+    timer.unref();
+    const onParentAbort = () => timeoutController.abort();
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "codex-cometix/2.1"
+        },
+        signal: timeoutController.signal
+      });
+      if (!response.ok) {
+        return { error: `${label}: HTTP ${response.status}` };
+      }
+      const raw = await response.json();
+      const models = parser(raw);
+      const count = Object.keys(models).length;
+      if (count < this.minModels) {
+        return { error: `${label}: only ${count} valid models (min ${this.minModels})` };
+      }
+      return { models };
+    } catch (error2) {
+      const message = error2 instanceof Error ? error2.message : String(error2);
+      return { error: `${label}: ${message}` };
+    } finally {
+      clearTimeout(timer);
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+  async persistResult(cachePath, source, models, nowMs) {
+    const sortedModels = Object.fromEntries(
+      Object.entries(models).sort(([a], [b]) => a.localeCompare(b))
+    );
+    const modelCount = Object.keys(sortedModels).length;
+    const doc = {
+      schema: 1,
+      source,
+      syncedAt: new Date(nowMs).toISOString(),
+      syncedAtMs: nowMs,
+      modelCount,
+      models: sortedModels
+    };
+    try {
+      await atomicWriteJson(cachePath, JSON.stringify(doc, null, 2) + "\n");
+      this.nextCheckAt = nowMs + this.intervalMs;
+      return { ok: true, source, modelCount, cachePath };
+    } catch (error2) {
+      this.nextCheckAt = nowMs + this.retryMs;
+      return {
+        ok: false,
+        cachePath,
+        error: `write failed: ${error2 instanceof Error ? error2.message : String(error2)}`
+      };
+    }
+  }
+};
+
 // src/collectors/session-tracker.ts
 var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 var DAY_MS = 24 * 60 * 60 * 1e3;
@@ -1671,11 +2014,13 @@ var SessionTracker = class {
   git;
   ledger;
   modelsRegistry;
+  priceSyncer;
   threads = /* @__PURE__ */ new Map();
   constructor(options = {}) {
     this.git = options.git ?? new GitCollector();
     this.ledger = options.ledger ?? new CostLedger();
     this.modelsRegistry = options.modelsRegistry ?? new LocalModelsRegistry();
+    this.priceSyncer = options.priceSyncer;
   }
   buildRenderContext(state, config, nowMs = Date.now()) {
     const thread = state.thread;
@@ -1683,6 +2028,9 @@ var SessionTracker = class {
     const metrics = this.observeThread(threadId, nowMs);
     const usage = thread?.usage?.total;
     const nativeCost = counter(thread?.usage?.cost?.total_cost_usd);
+    if (nativeCost === null && (config.modules.cost || config.modules.todayCost)) {
+      this.priceSyncer?.maybeSync(config, nowMs);
+    }
     const { model, price } = this.modelsRegistry.resolveForRender(
       thread?.model?.id,
       thread?.model?.display_name,
@@ -1742,6 +2090,7 @@ var SessionTracker = class {
   }
   dispose() {
     this.git.dispose();
+    this.priceSyncer?.dispose();
     this.ledger.flushSync();
     this.threads.clear();
   }
@@ -4262,10 +4611,10 @@ async function runPreview(baseConfig, options = {}) {
 }
 
 // src/cli/installer.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync4, realpathSync, renameSync as renameSync2, statSync as statSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync4, realpathSync, renameSync as renameSync2, statSync as statSync4, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { dirname as dirname3, join as join4, resolve as resolve3 } from "node:path";
+import { dirname as dirname4, join as join4, resolve as resolve3 } from "node:path";
 var PROVIDER = ["tui", "status_line_provider"];
 var HTTP_ONLY_FIELDS = [
   "url",
@@ -4581,12 +4930,12 @@ function writeConfig(filePath, content) {
   let mode = 384;
   try {
     target = realpathSync(filePath);
-    mode = statSync3(target).mode & 511;
+    mode = statSync4(target).mode & 511;
   } catch (error2) {
     if (error2.code !== "ENOENT") throw error2;
   }
-  mkdirSync2(dirname3(target), { recursive: true });
-  const temporary = `${target}.${process.pid}-${randomUUID2()}.tmp`;
+  mkdirSync2(dirname4(target), { recursive: true });
+  const temporary = `${target}.${process.pid}-${randomUUID3()}.tmp`;
   try {
     writeFileSync2(temporary, content, { encoding: "utf8", flag: "wx", mode });
     renameSync2(temporary, target);
@@ -4662,6 +5011,7 @@ Usage:
     --width <40..300>                       Simulate terminal width
   codex-cometix install                     Configure $CODEX_HOME/config.toml (MCP 2026-07-28 + statusline)
   codex-cometix uninstall                   Remove codex-cometix from $CODEX_HOME/config.toml
+  codex-cometix sync-prices [--if-stale]    Sync model prices from models.dev (LiteLLM fallback) to local cache
 `);
 }
 async function main() {
@@ -4671,7 +5021,8 @@ async function main() {
     const configLoader = new ConfigLoader();
     const git = new GitCollector();
     const ledger = new CostLedger();
-    const tracker = new SessionTracker({ git, ledger });
+    const priceSyncer = new PriceSyncer();
+    const tracker = new SessionTracker({ git, ledger, priceSyncer });
     process.on("exit", () => {
       tracker.dispose();
     });
@@ -4724,6 +5075,24 @@ async function main() {
     console.log(
       result.changed ? `Removed codex-cometix from ${result.configPath}` : `codex-cometix was not present in ${result.configPath}`
     );
+    return;
+  }
+  if (cmd === "sync-prices") {
+    const syncer = new PriceSyncer();
+    const force = !args.includes("--if-stale");
+    const result = await syncer.syncNow({ force });
+    if (result.ok) {
+      if (result.skipped) {
+        console.log(`Prices cache is already fresh -> ${result.cachePath}`);
+      } else {
+        console.log(
+          `Synced ${result.modelCount ?? 0} model prices from ${result.source} -> ${result.cachePath}`
+        );
+      }
+      return;
+    }
+    console.error(`Failed to sync model prices: ${result.error ?? "unknown error"}`);
+    process.exitCode = 1;
     return;
   }
   console.error(`Unknown command: ${cmd}`);

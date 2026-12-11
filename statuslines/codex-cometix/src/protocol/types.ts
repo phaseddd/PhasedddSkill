@@ -812,6 +812,7 @@ export interface UserConfig {
   barWidth: number;
   quotaBarWidth: number;
   eggLink: EggLinkConfig | null;
+  autoSyncPrices: boolean;
   modules: {
     runState: boolean;
     permissions: boolean;

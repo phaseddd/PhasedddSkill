@@ -84,6 +84,7 @@ Create `$CODEX_HOME/cometix-statusline.json` (defaults to `~/.codex/cometix-stat
     "label": "摸大肥鱼",
     "href": "http://127.0.0.1:49152/dance"
   },
+  "autoSyncPrices": true,
   "modules": {
     "runState": true,
     "permissions": true,
@@ -102,11 +103,13 @@ Create `$CODEX_HOME/cometix-statusline.json` (defaults to `~/.codex/cometix-stat
 
 Set `"eggLink": null` (default) to omit the hyperlink slot (0 UiTree nodes).
 
-### Optional Pricing Fallback (No Built-in Hardcoded Table)
+### Automatic Price Sync & Pricing Priority (Zero Built-in Hardcoded Table)
 
-`codex-cometix` prefers Codex's native `usage.cost.total_cost_usd` (mirroring `CCometixLine`). When native cost is absent, supply either:
-- `pricingOverrides` in `cometix-statusline.json` (highest priority), or
-- `$CODEX_HOME/cometix-prices.json` (supports both flat `{ "model-slug": { "inputPerMillion": ..., "cachedInputPerMillion": ..., "cacheWritePerMillion": ..., "outputPerMillion": ... } }` and `agy-zh-pack` date-tiered `{ "models": { ... } }` format with `{ in, cache, cw?, out }`).
+`codex-cometix` prefers Codex's native `usage.cost.total_cost_usd` (mirroring `CCometixLine`). When native cost is absent (e.g., personal ChatGPT Plus/Pro subscriptions), it resolves token pricing in strict 4-tier priority:
+1. `pricingOverrides` in `cometix-statusline.json` (highest priority)
+2. `$CODEX_HOME/cometix-prices.json` (manual external file; supports both flat `{ in, cache, cw?, out }` / `ModelPriceRate` and `agy-zh-pack` date-tiered format)
+3. `$CODEX_HOME/cometix-prices-cache.json` (auto-synced in the background every 12h from `models.dev` with LiteLLM fallback, zero `git pull` required; disable background network sync with `"autoSyncPrices": false` or force an immediate refresh via `node dist/index.mjs sync-prices`)
+4. `$CODEX_HOME/models_cache.json` (lowest, if Codex ever embeds pricing metadata)
 
 `cacheWritePerMillion` (alias `cw` / `cache_write_per_million`) is optional and defaults to `inputPerMillion` when omitted. Daily totals in `cometix-ledger-v2.json` automatically bank prior same-day spend across `/clear` or session counter resets (`0 → 4 → 0 → 1.5 = $5.50`).
 

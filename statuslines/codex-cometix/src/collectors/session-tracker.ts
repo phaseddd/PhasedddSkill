@@ -4,6 +4,7 @@ import type {
 } from "../protocol/types.js";
 import { GitCollector } from "./git.js";
 import { CostLedger } from "./ledger.js";
+import type { PriceSyncer } from "./price-sync.js";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -106,12 +107,19 @@ export class SessionTracker {
   private readonly git: GitCollector;
   private readonly ledger: CostLedger;
   private readonly modelsRegistry: LocalModelsRegistry;
+  private readonly priceSyncer: PriceSyncer | undefined;
   private readonly threads = new Map<string, ThreadMetrics>();
 
-  constructor(options: { git?: GitCollector; ledger?: CostLedger; modelsRegistry?: LocalModelsRegistry } = {}) {
+  constructor(options: {
+    git?: GitCollector;
+    ledger?: CostLedger;
+    modelsRegistry?: LocalModelsRegistry;
+    priceSyncer?: PriceSyncer;
+  } = {}) {
     this.git = options.git ?? new GitCollector();
     this.ledger = options.ledger ?? new CostLedger();
     this.modelsRegistry = options.modelsRegistry ?? new LocalModelsRegistry();
+    this.priceSyncer = options.priceSyncer;
   }
 
   buildRenderContext(
@@ -125,6 +133,9 @@ export class SessionTracker {
 
     const usage = thread?.usage?.total;
     const nativeCost = counter(thread?.usage?.cost?.total_cost_usd);
+    if (nativeCost === null && (config.modules.cost || config.modules.todayCost)) {
+      this.priceSyncer?.maybeSync(config, nowMs);
+    }
     const { model, price } = this.modelsRegistry.resolveForRender(
       thread?.model?.id,
       thread?.model?.display_name,
@@ -188,6 +199,7 @@ export class SessionTracker {
 
   dispose(): void {
     this.git.dispose();
+    this.priceSyncer?.dispose();
     this.ledger.flushSync();
     this.threads.clear();
   }

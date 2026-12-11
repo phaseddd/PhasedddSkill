@@ -30,6 +30,7 @@ export const DEFAULT_CONFIG: UserConfig = Object.freeze({
   barWidth: 8,
   quotaBarWidth: 6,
   eggLink: null,
+  autoSyncPrices: true,
   modules: Object.freeze({
     runState: true,
     permissions: true,
@@ -99,6 +100,8 @@ export function normalizeConfig(raw: unknown): UserConfig {
     barWidth: width(config.barWidth, DEFAULT_CONFIG.barWidth),
     quotaBarWidth: width(config.quotaBarWidth, DEFAULT_CONFIG.quotaBarWidth),
     eggLink: normalizeEggLink(config.eggLink),
+    autoSyncPrices: typeof config.autoSyncPrices === "boolean"
+      ? config.autoSyncPrices : DEFAULT_CONFIG.autoSyncPrices,
     modules,
     pricingOverrides: Object.fromEntries(overrides),
   };

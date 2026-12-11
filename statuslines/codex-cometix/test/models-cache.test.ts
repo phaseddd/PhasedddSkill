@@ -177,7 +177,11 @@ describe("models cache and config", () => {
     assert.equal(DEFAULT_CONFIG.contextWidget, "gauge");
     assert.equal(DEFAULT_CONFIG.quotaBar, "thin");
     assert.equal(DEFAULT_CONFIG.skin, "plain");
+    assert.equal(DEFAULT_CONFIG.autoSyncPrices, true);
     assert.equal(normalizeConfig(null).palette, "cometix");
+    assert.equal(normalizeConfig(null).autoSyncPrices, true);
+    assert.equal(normalizeConfig({ autoSyncPrices: false }).autoSyncPrices, false);
+    assert.equal(normalizeConfig({ autoSyncPrices: "nope" }).autoSyncPrices, true);
     assert.equal(normalizeConfig({ palette: "cometix-dark" }).palette, "cometix");
     assert.equal(normalizeConfig({ modules: { paceBar: false } }).quotaBar, "none");
     assert.equal(normalizeConfig({ quotaBar: "thin", modules: { paceBar: false } }).quotaBar, "thin");

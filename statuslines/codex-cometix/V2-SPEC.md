@@ -51,9 +51,10 @@ Codex `rust-v0.175.0` requires BOTH feature flag AND stdio server opt-in env for
 2. **Git (`src/collectors/git.ts`)**:
    - Strip inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_SUPER_PREFIX` from child env so linked worktrees never resolve another checkout.
    - Reset `added`/`deleted` to `0` on branch switch when diff fails; compute TTL from refresh completion time.
-3. **Pricing (`src/config/models-cache.ts`)**:
+3. **Pricing & Background Auto-Sync (`src/config/models-cache.ts` + `src/collectors/price-sync.ts`)**:
    - Boundary-safe key matching (prefix match requires `-`, `.`, or end of string so `gpt-5` never matches `gpt-50`).
-   - Strict tier priority: `user pricingOverrides` > `cometix-prices.json` > `models_cache.json` (longer external key never overrides user key).
+   - Strict 4-tier priority: `user pricingOverrides` > manual `cometix-prices.json` > auto-synced `cometix-prices-cache.json` > `models_cache.json` (longer lower-tier key never overrides higher-tier key).
+   - Non-blocking background SWR price sync (`autoSyncPrices`, default `true`, 12h TTL via file `mtimeMs` shared across peer processes, 30m retry backoff on failure, `models.dev` primary + LiteLLM fallback, sanity bounds + atomic write so bad upstream data never clobbers a working local cache; manual CLI `node dist/index.mjs sync-prices`).
    - Supports optional independent cache-write price `cacheWritePerMillion` (aliases `cache_write_per_million`, `cw` from `agy-zh-pack`), defaulting to `inputPerMillion` when omitted.
 4. **Session Tracker (`src/collectors/session-tracker.ts`)**:
    - Preserve unclamped upstream `used_percent` (`> 100` allowed) for display & pace math; compute `remainingPct = Math.max(0, 100 - usedPct)`.

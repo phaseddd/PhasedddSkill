@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { ConfigLoader, DEFAULT_CONFIG } from "./config/schema.js";
 import { GitCollector } from "./collectors/git.js";
 import { CostLedger } from "./collectors/ledger.js";
+import { PriceSyncer } from "./collectors/price-sync.js";
 import { SessionTracker } from "./collectors/session-tracker.js";
 import { renderStatusline } from "./design/renderer.js";
 import { startMcpServer } from "./protocol/mcp-server.js";
@@ -54,6 +55,7 @@ Usage:
     --width <40..300>                       Simulate terminal width
   codex-cometix install                     Configure $CODEX_HOME/config.toml (MCP 2026-07-28 + statusline)
   codex-cometix uninstall                   Remove codex-cometix from $CODEX_HOME/config.toml
+  codex-cometix sync-prices [--if-stale]    Sync model prices from models.dev (LiteLLM fallback) to local cache
 `);
 }
 
@@ -65,7 +67,8 @@ async function main(): Promise<void> {
     const configLoader = new ConfigLoader();
     const git = new GitCollector();
     const ledger = new CostLedger();
-    const tracker = new SessionTracker({ git, ledger });
+    const priceSyncer = new PriceSyncer();
+    const tracker = new SessionTracker({ git, ledger, priceSyncer });
 
     // tracker.dispose() already flushes ledger synchronously once.
     process.on("exit", () => {
@@ -130,6 +133,25 @@ async function main(): Promise<void> {
         ? `Removed codex-cometix from ${result.configPath}`
         : `codex-cometix was not present in ${result.configPath}`,
     );
+    return;
+  }
+
+  if (cmd === "sync-prices") {
+    const syncer = new PriceSyncer();
+    const force = !args.includes("--if-stale");
+    const result = await syncer.syncNow({ force });
+    if (result.ok) {
+      if (result.skipped) {
+        console.log(`Prices cache is already fresh -> ${result.cachePath}`);
+      } else {
+        console.log(
+          `Synced ${result.modelCount ?? 0} model prices from ${result.source} -> ${result.cachePath}`,
+        );
+      }
+      return;
+    }
+    console.error(`Failed to sync model prices: ${result.error ?? "unknown error"}`);
+    process.exitCode = 1;
     return;
   }
 

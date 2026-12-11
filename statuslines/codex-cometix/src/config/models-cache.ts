@@ -5,7 +5,8 @@ import type { ModelPriceRate, TokenUsage } from "../protocol/types.js";
 
 /**
  * Local Codex model metadata reader (`$CODEX_HOME/models_cache.json` or `~/.codex/models_cache.json`)
- * plus optional external pricing file (`$CODEX_HOME/cometix-prices.json`,
+ * plus external pricing files (`$CODEX_HOME/cometix-prices.json` manual override and
+ * `$CODEX_HOME/cometix-prices-cache.json` auto-synced from models.dev / LiteLLM,
  * supporting both direct ModelPriceRate maps and agy-zh-pack `data/prices.json` tiered format).
  *
  * Uses bigint stat mtime caching (committed ONLY after successful parse so transient Windows read
@@ -147,6 +148,10 @@ export function getExternalPricesPath(): string {
   return process.env.CODEX_COMETIX_PRICES || join(codexHomeDir(), "cometix-prices.json");
 }
 
+export function getSyncedPricesPath(): string {
+  return process.env.CODEX_COMETIX_PRICES_CACHE || join(codexHomeDir(), "cometix-prices-cache.json");
+}
+
 function isModelKeyBoundary(ch: string | undefined): boolean {
   return ch === undefined || ch === "-" || ch === ".";
 }
@@ -187,17 +192,31 @@ function normalizedOverrides(overrides?: Record<string, ModelPriceRate>): Map<st
   return prices;
 }
 
+interface TierFileCache {
+  ver: string | undefined;
+  tiers: Map<string, ParsedPriceTier[]>;
+}
+
 export class LocalModelsRegistry {
   private readonly modelsCachePath: string | undefined;
   private readonly externalPricesPath: string | undefined;
+  private readonly syncedPricesPath: string | null | undefined;
   private modelsCacheVer: string | undefined;
-  private externalPricesVer: string | undefined;
   private cachedModels = new Map<string, CachedModelMetadata>();
-  private externalPriceTiers = new Map<string, ParsedPriceTier[]>();
+  private readonly externalCache: TierFileCache = { ver: undefined, tiers: new Map() };
+  private readonly syncedCache: TierFileCache = { ver: undefined, tiers: new Map() };
 
-  constructor(options: { modelsCachePath?: string; externalPricesPath?: string } = {}) {
+  constructor(
+    options: { modelsCachePath?: string; externalPricesPath?: string; syncedPricesPath?: string | null } = {},
+  ) {
     this.modelsCachePath = options.modelsCachePath;
     this.externalPricesPath = options.externalPricesPath;
+    // Keep custom externalPricesPath fixtures isolated unless syncedPricesPath is explicitly provided.
+    this.syncedPricesPath = options.syncedPricesPath !== undefined
+      ? options.syncedPricesPath
+      : options.externalPricesPath !== undefined
+        ? null
+        : undefined;
   }
 
   private resolveModelsPath(): string {
@@ -206,6 +225,11 @@ export class LocalModelsRegistry {
 
   private resolvePricesPath(): string {
     return this.externalPricesPath ?? getExternalPricesPath();
+  }
+
+  private resolveSyncedPricesPath(): string | null {
+    if (this.syncedPricesPath === null) return null;
+    return this.syncedPricesPath ?? getSyncedPricesPath();
   }
 
   private refreshModelsCache(): void {
@@ -262,17 +286,21 @@ export class LocalModelsRegistry {
     }
   }
 
-  private refreshExternalPrices(): void {
-    const filePath = this.resolvePricesPath();
+  private refreshPriceTiersFile(filePath: string | null, cache: TierFileCache): void {
+    if (!filePath) {
+      cache.ver = undefined;
+      cache.tiers.clear();
+      return;
+    }
     try {
       const stat = statSync(filePath, { bigint: true, throwIfNoEntry: false });
       if (!stat?.isFile()) {
-        this.externalPricesVer = undefined;
-        this.externalPriceTiers.clear();
+        cache.ver = undefined;
+        cache.tiers.clear();
         return;
       }
       const ver = `${filePath}:${stat.mtimeNs}/${stat.ctimeNs}/${stat.ino}/${stat.size}`;
-      if (ver === this.externalPricesVer) return;
+      if (ver === cache.ver) return;
 
       const parsed = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, "")) as Record<
         string,
@@ -290,8 +318,8 @@ export class LocalModelsRegistry {
           next.set(normalizeModelKey(key), tiers);
         }
       }
-      this.externalPriceTiers = next;
-      this.externalPricesVer = ver;
+      cache.tiers = next;
+      cache.ver = ver;
     } catch {
       // Never throw; allow retry on next poll if transient.
     }
@@ -317,6 +345,7 @@ export class LocalModelsRegistry {
     const name = typeof displayName === "string" ? normalizeModelKey(displayName) : "";
     const price = matchPrice(id, name, normalizedOverrides(pricing.overrides))
       ?? matchPrice(id, name, this.externalPrices(pricing.nowMs))
+      ?? matchPrice(id, name, this.syncedPrices(pricing.nowMs))
       ?? matchPrice(id, name, this.modelPrices());
     return { model, price };
   }
@@ -336,7 +365,10 @@ export class LocalModelsRegistry {
   ): Record<string, ModelPriceRate> {
     this.refreshModelsCache();
     return Object.fromEntries([
-      ...this.modelPrices(), ...this.externalPrices(nowMs), ...normalizedOverrides(userOverrides),
+      ...this.modelPrices(),
+      ...this.syncedPrices(nowMs),
+      ...this.externalPrices(nowMs),
+      ...normalizedOverrides(userOverrides),
     ]);
   }
 
@@ -346,12 +378,24 @@ export class LocalModelsRegistry {
     }
   }
 
-  private *externalPrices(nowMs: number): IterableIterator<readonly [string, ModelPriceRate]> {
-    this.refreshExternalPrices();
+  private *tiersAsPrices(
+    filePath: string | null,
+    cache: TierFileCache,
+    nowMs: number,
+  ): IterableIterator<readonly [string, ModelPriceRate]> {
+    this.refreshPriceTiersFile(filePath, cache);
     const todayKey = pricingDateKey(nowMs);
-    for (const [key, tiers] of this.externalPriceTiers.entries()) {
+    for (const [key, tiers] of cache.tiers.entries()) {
       const active = tiers.find((t) => t.untilDate === null || todayKey < t.untilDate);
       if (key && active) yield [key, active.rate];
     }
+  }
+
+  private externalPrices(nowMs: number): IterableIterator<readonly [string, ModelPriceRate]> {
+    return this.tiersAsPrices(this.resolvePricesPath(), this.externalCache, nowMs);
+  }
+
+  private syncedPrices(nowMs: number): IterableIterator<readonly [string, ModelPriceRate]> {
+    return this.tiersAsPrices(this.resolveSyncedPricesPath(), this.syncedCache, nowMs);
   }
 }

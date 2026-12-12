@@ -12,6 +12,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -830,28 +831,225 @@ function cmdBeat(flags) {
 // Command: dispatch (Compile Isolated PACKET.md + Hard Invariant Lints + Firewalls)
 // ---------------------------------------------------------------------------
 
-function resolveVisibleEntry(ws, entry, anchorState) {
+function normalizeForCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function expandHomePath(p) {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
+
+function toWorkspaceRelative(ws, absPath) {
+  const rel = path.relative(ws, absPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return rel.replace(/\\/g, "/");
+}
+
+function resolveVisibleEntry(ws, rawEntry, anchorState, roleId) {
+  const entry = String(rawEntry ?? "").trim();
+  if (!entry) {
+    return { ok: false, error: `[Visible 无效项] 角色 ${roleId} 的 visible 包含空条目` };
+  }
+
+  // 1. Anchor partition tokens: anchor:latest | anchor:v<N>[.md]
   if (entry === "anchor:latest") {
     return {
-      label: `anchor/v${anchorState.latest.version}.md（不可变最新锚点）`,
+      ok: true,
+      kind: "path",
+      raw: entry,
+      label: `anchor/${anchorState.latest.file}（不可变最新锚点）`,
       path: anchorState.filePath,
+      ws_rel: `anchor/${anchorState.latest.file}`,
       embed_anchor: true,
+      is_latest_anchor: true,
     };
   }
-  if (entry === "evidence:all") {
+  const anchorVerMatch = /^anchor:v(\d+)(?:\.md)?$/i.exec(entry);
+  if (anchorVerMatch) {
+    const verNum = Number(anchorVerMatch[1]);
+    const rec = (anchorState.manifest.versions || []).find((v) => v.version === verNum);
+    if (!rec) {
+      return {
+        ok: false,
+        error: `[Visible 锚点不存在] 角色 ${roleId} 请求的 "${entry}" 不存在（当前锚点版本：v1..v${anchorState.latest.version}）`,
+      };
+    }
+    const fp = path.join(ws, "anchor", rec.file);
+    if (!fs.existsSync(fp)) {
+      return {
+        ok: false,
+        error: `[Visible 锚点缺失] 锚点文件丢失：${fp}`,
+      };
+    }
+    const actualHash = sha256(fs.readFileSync(fp, "utf8"));
+    if (actualHash !== rec.sha256) {
+      return {
+        ok: false,
+        error: `[不变量 2 · 历史锚点篡改] 锚点 ${rec.file} SHA-256 校验失败（期望 ${rec.sha256.slice(0, 16)}...，实际 ${actualHash.slice(0, 16)}...）`,
+      };
+    }
+    const isLatest = rec.version === anchorState.latest.version;
     return {
-      label: "evidence/（已证实一手事实区）",
-      path: path.join(ws, "evidence"),
+      ok: true,
+      kind: "path",
+      raw: entry,
+      label: isLatest
+        ? `anchor/${rec.file}（不可变最新锚点）`
+        : `anchor/${rec.file}（历史不可变锚点 v${rec.version}）`,
+      path: fp,
+      ws_rel: `anchor/${rec.file}`,
+      embed_anchor: isLatest,
+      is_latest_anchor: isLatest,
     };
   }
-  if (entry === "authority:all") {
+  if (/^anchor:/i.test(entry)) {
     return {
-      label: "authority/（唯一权威态区）",
-      path: path.join(ws, "authority"),
+      ok: false,
+      error: `[Visible 锚点语法错误] 角色 ${roleId} 的 "${entry}" 无法识别（支持 anchor:latest 或 anchor:v<编号>）`,
     };
   }
-  const abs = path.isAbsolute(entry) ? entry : path.resolve(ws, entry);
-  return { label: entry, path: abs };
+
+  // 2. Partition shorthand tokens: evidence:all | evidence:<rel> | authority:all | authority:<rel> | proposals:<rel>
+  const zoneMatch = /^(evidence|authority|proposals):(.*)$/i.exec(entry);
+  if (zoneMatch) {
+    const zone = zoneMatch[1].toLowerCase();
+    const sub = zoneMatch[2].trim();
+    const zoneDir = path.join(ws, zone);
+
+    if ((zone === "evidence" || zone === "authority") && sub.toLowerCase() === "all") {
+      if (!fs.existsSync(zoneDir)) {
+        return {
+          ok: false,
+          error: `[Visible 分区缺失] 角色 ${roleId} 引用的工作区分区不存在：${zoneDir}`,
+        };
+      }
+      return {
+        ok: true,
+        kind: "path",
+        raw: entry,
+        label:
+          zone === "evidence"
+            ? "evidence/（已证实一手事实区）"
+            : "authority/（唯一权威态区）",
+        path: zoneDir,
+        ws_rel: zone,
+      };
+    }
+
+    if (zone === "proposals" && sub.toLowerCase() === "all") {
+      return {
+        ok: false,
+        error: `[不变量 2 · 提案区越权] 角色 ${roleId} 禁止使用 "proposals:all"（请精确指定具体提案文件，防止未过门提案污染或盲态泄露）`,
+      };
+    }
+
+    if (!sub) {
+      return {
+        ok: false,
+        error: `[Visible 分区语法错误] 角色 ${roleId} 的 "${entry}" 缺少目标文件或子路径`,
+      };
+    }
+
+    const target = path.resolve(zoneDir, sub);
+    const relFromZone = path.relative(zoneDir, target);
+    if (relFromZone.startsWith("..") || path.isAbsolute(relFromZone)) {
+      return {
+        ok: false,
+        error: `[Visible 路径越界] 角色 ${roleId} 的 "${entry}" 越出 ${zone}/ 目录边界`,
+      };
+    }
+    if (!fs.existsSync(target)) {
+      return {
+        ok: false,
+        error: `[Visible 分区文件不存在] 角色 ${roleId} 引用的 "${entry}" 不存在（解析路径：${target}）`,
+      };
+    }
+    const cleanRel = relFromZone.replace(/\\/g, "/");
+    return {
+      ok: true,
+      kind: "path",
+      raw: entry,
+      label: `${zone}/${cleanRel}`,
+      path: target,
+      ws_rel: `${zone}/${cleanRel}`,
+    };
+  }
+
+  // 3. Inline conceptual/external read-only scope: scope:<description>
+  const scopeMatch = /^scope:(.*)$/i.exec(entry);
+  if (scopeMatch) {
+    const desc = scopeMatch[1].trim();
+    if (!desc) {
+      return {
+        ok: false,
+        error: `[Visible 范围为空] 角色 ${roleId} 的 "scope:" 后缺少只读范围说明`,
+      };
+    }
+    return {
+      ok: true,
+      kind: "scope",
+      raw: entry,
+      label: desc,
+    };
+  }
+
+  // 4. External read-only URL: http://... or https://...
+  if (/^https?:\/\//i.test(entry)) {
+    try {
+      const parsed = new URL(entry);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return {
+          ok: true,
+          kind: "url",
+          raw: entry,
+          label: entry,
+          url: entry,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        error: `[Visible URL 无效] 角色 ${roleId} 的 "${entry}" 不是合法的 HTTP(S) URL`,
+      };
+    }
+  }
+
+  // 5. Reject unrecognized multi-char scheme tokens cleanly (do not confuse with Windows drive letter like C:\)
+  const unknownScheme = /^([a-zA-Z][a-zA-Z0-9_-]+):/.exec(entry);
+  if (unknownScheme) {
+    return {
+      ok: false,
+      error: `[Visible 未知前缀] 角色 ${roleId} 的 "${entry}" 使用了未支持前缀 "${unknownScheme[1]}:"（支持 anchor: / evidence: / authority: / proposals: / scope: / http(s)://，或真实本地路径；非文件只读范围请放入 visible_scopes）`,
+    };
+  }
+
+  // 6. Concrete local filesystem path (absolute, ~/ home-relative, or workspace-relative)
+  const expanded = expandHomePath(entry);
+  const abs = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(ws, expanded);
+  if (!fs.existsSync(abs)) {
+    return {
+      ok: false,
+      error: `[Visible 路径不存在] 角色 ${roleId} 的 visible 项 "${entry}" 在磁盘上不存在（已按 ${abs} 核查）。若它属于外部/非文件只读范围（如公开文档、网页、CLI 帮助），请放入 visible_scopes（或加 "scope:" 前缀）；若它是本地文件/目录，请核对真实路径或使用 evidence:<文件> / authority:<文件> / anchor:v<编号>。`,
+    };
+  }
+
+  const wsRel = toWorkspaceRelative(ws, abs);
+  const isLatestAnchor = normalizeForCompare(abs) === normalizeForCompare(anchorState.filePath);
+  return {
+    ok: true,
+    kind: "path",
+    raw: entry,
+    label: isLatestAnchor ? `anchor/${anchorState.latest.file}（不可变最新锚点）` : entry,
+    path: abs,
+    ws_rel: wsRel,
+    embed_anchor: isLatestAnchor,
+    is_latest_anchor: isLatestAnchor,
+  };
 }
 
 function buildOutputContract(roleType) {
@@ -928,6 +1126,8 @@ function cmdDispatch(flags) {
   }
 
   const seenRoleIds = new Set();
+  const resolvedByRole = new Map();
+
   for (const r of roles) {
     if (!r.role_id || !/^[a-zA-Z0-9._-]+$/.test(r.role_id)) {
       hardViolations.push(`非法 role_id：${r.role_id}`);
@@ -945,7 +1145,16 @@ function cmdDispatch(flags) {
     if (!r.mission || !String(r.mission).trim()) {
       hardViolations.push(`角色 ${r.role_id} 缺少明确任务指令 mission`);
     }
+
+    if (r.visible !== undefined && !Array.isArray(r.visible)) {
+      hardViolations.push(`角色 ${r.role_id} 的 visible 必须为字符串数组`);
+    }
+    if (r.visible_scopes !== undefined && !Array.isArray(r.visible_scopes)) {
+      hardViolations.push(`角色 ${r.role_id} 的 visible_scopes 必须为字符串数组`);
+    }
+
     const vis = Array.isArray(r.visible) ? r.visible : [];
+    const rawScopes = Array.isArray(r.visible_scopes) ? r.visible_scopes : [];
     const blind = Array.isArray(r.blind) ? r.blind : [];
 
     if (blind.length === 0) {
@@ -954,36 +1163,94 @@ function cmdDispatch(flags) {
       );
     }
 
-    if (ANCHOR_REQUIRED_ROLES.has(r.role_type) && !vis.includes("anchor:latest")) {
+    const resolvedItems = [];
+    const failedRawEntries = [];
+    for (const entry of vis) {
+      const res = resolveVisibleEntry(ws, entry, anchorState, r.role_id);
+      if (!res.ok) {
+        hardViolations.push(res.error);
+        const trimmed = String(entry ?? "").trim();
+        if (trimmed) failedRawEntries.push(trimmed);
+      } else {
+        resolvedItems.push(res);
+      }
+    }
+    for (const s of rawScopes) {
+      const desc = String(s ?? "").trim();
+      if (!desc) {
+        hardViolations.push(`[Visible Scopes 无效项] 角色 ${r.role_id} 的 visible_scopes 包含空条目`);
+      } else {
+        resolvedItems.push({ ok: true, kind: "scope", raw: desc, label: desc });
+      }
+    }
+    resolvedByRole.set(r.role_id, resolvedItems);
+
+    const hasLatestAnchor = resolvedItems.some((item) => item.is_latest_anchor);
+    if (ANCHOR_REQUIRED_ROLES.has(r.role_type) && !hasLatestAnchor) {
       hardViolations.push(
-        `[不变量 2 · 原始锚点直连违规] 角色 ${r.role_id} (${r.role_type}) 的 visible 必须包含 "anchor:latest"`
+        `[不变量 2 · 原始锚点直连违规] 角色 ${r.role_id} (${r.role_type}) 的 visible 必须包含 "anchor:latest"（或指向最新锚点 anchor/v${anchorState.latest.version}.md）`
       );
     }
 
-    // Check Clean-Room & Cold-Start trace leakage
+    // Build inspection targets per resolved item AND failed raw entries (so missing-path errors never mask isolation violations)
+    const inspectionTargets = [
+      ...resolvedItems.map((item) => {
+        const probes = [item.raw || item.label || ""];
+        if (item.ws_rel) probes.push(item.ws_rel);
+        else if (item.path) probes.push(path.basename(item.path));
+        return { raw: item.raw || item.label, probes };
+      }),
+      ...failedRawEntries.map((raw) => ({ raw, probes: [raw] })),
+    ];
+
+    // Check Clean-Room & Cold-Start trace leakage (applies to BOTH visible paths and visible_scopes)
     if (TRACE_FORBIDDEN_ROLES.has(r.role_type)) {
-      for (const v of vis) {
-        const low = String(v).toLowerCase();
-        if (TRACE_SUSPECT_TOKENS.some((tok) => low.includes(tok))) {
+      for (const { raw, probes } of inspectionTargets) {
+        const hitTrace = probes.some((p) => {
+          const low = String(p).toLowerCase();
+          return TRACE_SUSPECT_TOKENS.some((tok) => low.includes(tok));
+        });
+        if (hitTrace) {
           hardViolations.push(
-            `[洁净室/冷启动硬隔离违规] 角色 ${r.role_id} (${r.role_type}) 严禁读取推理史/中间总结/旧派单：${v}`
+            `[洁净室/冷启动硬隔离违规] 角色 ${r.role_id} (${r.role_type}) 严禁读取推理史/中间总结/旧派单：${raw}`
           );
         }
-        if (r.role_type === "cold-start" && (low.includes("proposals/") || low.includes("proposals\\"))) {
+        const hitProposals = probes.some((p) => {
+          const norm = String(p).replace(/\\/g, "/").toLowerCase();
+          return (
+            norm === "proposals" ||
+            norm.startsWith("proposals/") ||
+            norm.includes("/proposals/") ||
+            norm.startsWith("proposals:")
+          );
+        });
+        if (r.role_type === "cold-start" && hitProposals) {
           hardViolations.push(
-            `[冷启动防锚定硬违规] 角色 ${r.role_id} (cold-start) 严禁读取失败提案路径 ${v}，请只传剥离推理史后的最小客观僵局事实`
+            `[冷启动防锚定硬违规] 角色 ${r.role_id} (cold-start) 严禁读取失败提案路径 ${raw}，请只传剥离推理史后的最小客观僵局事实`
           );
         }
       }
     }
 
-    // Check Blind Sibling Isolation
+    // Check Blind Sibling Isolation (applies to BOTH visible paths and visible_scopes)
     if (BLIND_SIBLING_ROLES.has(r.role_type)) {
-      for (const v of vis) {
-        const norm = String(v).replace(/\\/g, "/").toLowerCase();
-        if (norm.includes(`proposals/${beatId}/`)) {
+      const siblingPrefix = `proposals/${beatId}/`.toLowerCase();
+      const siblingDir = `proposals/${beatId}`.toLowerCase();
+      const siblingTokenPrefix = `proposals:${beatId}/`.toLowerCase();
+      for (const { raw, probes } of inspectionTargets) {
+        const hitSibling = probes.some((p) => {
+          const norm = String(p).replace(/\\/g, "/").toLowerCase();
+          return (
+            norm === siblingDir ||
+            norm.includes(siblingPrefix) ||
+            norm.endsWith(`/${siblingDir}`) ||
+            norm.startsWith(siblingTokenPrefix) ||
+            norm === `proposals:${beatId}`.toLowerCase()
+          );
+        });
+        if (hitSibling) {
           hardViolations.push(
-            `[盲态硬隔离违规] 角色 ${r.role_id} (${r.role_type}) 严禁在 visible 中读取同拍其他分支提案：${v}`
+            `[盲态硬隔离违规] 角色 ${r.role_id} (${r.role_type}) 严禁在 visible 中读取同拍其他分支提案：${raw}`
           );
         }
       }
@@ -1073,8 +1340,30 @@ function cmdDispatch(flags) {
     const packetPath = path.join(dispatchDir, "PACKET.md");
     const outputPath = path.join(proposalDir, "OUTPUT.md");
 
-    const resolvedVisible = (r.visible || []).map((e) => resolveVisibleEntry(ws, e, anchorState));
-    const embedAnchor = resolvedVisible.some((x) => x.embed_anchor);
+    const resolvedVisible = resolvedByRole.get(r.role_id) || [];
+    const visiblePaths = resolvedVisible.filter((x) => x.kind === "path");
+    const visibleUrls = resolvedVisible.filter((x) => x.kind === "url");
+    const visibleScopes = resolvedVisible.filter((x) => x.kind === "scope");
+    const embedAnchor = visiblePaths.some((x) => x.embed_anchor);
+
+    const visiblePathLines =
+      visiblePaths.length > 0
+        ? visiblePaths.map((x) =>
+            path.isAbsolute(x.label) && normalizeForCompare(x.label) === normalizeForCompare(x.path)
+              ? `- \`${x.path}\``
+              : `- ${x.label} → \`${x.path}\``
+          )
+        : ["- （无本地文件白名单）"];
+
+    const visibleScopeSection =
+      visibleUrls.length > 0 || visibleScopes.length > 0
+        ? [
+            "",
+            "### 允许访问的外部 / 非文件只读范围（Visible Scopes）",
+            ...visibleUrls.map((x) => `- [外部URL] ${x.url}`),
+            ...visibleScopes.map((x) => `- [只读范围] ${x.label}`),
+          ]
+        : [];
 
     const packetLines = [
       `# 隔离派单包（${beatId} / ${r.role_id}）`,
@@ -1089,12 +1378,13 @@ function cmdDispatch(flags) {
       "",
       "## 一、严格信息边界（不变量 2 · 强制遵守）",
       "",
-      "### 允许读取白名单（Visible）",
-      ...resolvedVisible.map((x) => `- ${x.label} → \`${x.path}\``),
+      "### 允许读取的本地材料（Visible Paths · 编译期已核验存在）",
+      ...visiblePathLines,
+      ...visibleScopeSection,
       "",
       "### 绝对禁止读取黑名单（Blind）",
       ...(r.blind || []).map((b) => `- [禁止] ${b}`),
-      "- [禁止] 严禁读取上述 Visible 列表之外的任何其他执行体提案、聊天记录、中间总结或未授权目录。",
+      "- [禁止] 严禁读取上述 Visible（本地材料与只读范围）之外的任何其他执行体提案、聊天记录、中间总结或未授权目录。",
       "",
       "---",
       "",
@@ -1141,6 +1431,8 @@ function cmdDispatch(flags) {
       role_type: r.role_type,
       packet_path: packetPath,
       output_path: outputPath,
+      visible_paths: visiblePaths.map((x) => x.path),
+      visible_scopes: [...visibleUrls.map((x) => x.url), ...visibleScopes.map((x) => x.label)],
       handoff_pointer: handoffLine,
       compiled_at: nowIso(),
     };

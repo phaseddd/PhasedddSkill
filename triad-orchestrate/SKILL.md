@@ -87,8 +87,12 @@ ORCH dispatch --mission <id> --spec <dispatch.json>
 
 **退出码处理纪律（绝不绕过）**：
 - **Exit 0**：5 条不变量硬门禁与防火墙全部通过。引擎已在 `dispatches/beat-XX/<role_id>/PACKET.md` 生成自包含隔离派单包（内嵌原字锚点、精确 `Visible/Blind` 边界、强制输出结构契约），并打印每路**单行派发指针**。
-- **Exit 2（底盘不变量硬拦截 — 不可绕过）**：说明存在锚点被篡改、洁净室/冷启动混入上游推演史、盲态分支偷看同拍提案、同拍出现多个 `integrator-commit` 写口、或缺失 5 项接线。**必须修正拓扑与隔离声明后重试。**
+- **Exit 2（底盘不变量硬拦截 — 不可绕过）**：说明存在锚点被篡改、洁净室/冷启动混入上游推演史、盲态分支偷看同拍提案、同拍出现多个 `integrator-commit` 写口、`visible` 含不存在的本地路径或非法前缀、或缺失 5 项接线。**必须修正拓扑与隔离声明后重试。**
 - **Exit 3（策略级防火墙阻断）**：说明触犯了防「弱带偏强」防火墙（例如试图把 `probation` 或 `degraded` 执行体直接放到 `integrator-commit` 或无门禁 `upstream-serial`）。优先调整拓扑将未校准节点改置并行提案区/外围卫星轨；仅当人类明确知情授权时，方可附 `--override-reason "<具体理由>"` 留痕放行。
+
+**`visible` 与 `visible_scopes` 边界契约（零幽灵路径）**：
+- `visible` 只放**可校验的实体定位**：分区引用（`anchor:latest`、`anchor:v<N>`、`evidence:all`、`evidence:<文件>`、`authority:all`、`authority:<文件>`、`proposals:<相对路径>`）、真实存在的本地路径（绝对路径、`~/` 或工作区相对路径）、外部只读 `http(s)://` URL，或内联 `scope:<说明>`；本地路径在编译期强检存在性。
+- `visible_scopes`（可选数组）专门放**非文件型外部/概念只读范围**（如公开互联网检索、官方文档、本机 CLI `--help` / 只读元数据查询），编译进 `PACKET.md` 独立小节且同样受洁净室/盲态隔离硬检。
 
 ### Step 3：传输无关并发派发（多独立会话执行约定）
 
@@ -163,6 +167,7 @@ ORCH observe --mission <id> --spec <telemetry.json>
       "role_type": "clean-room-audit",
       "mission": "以主动证伪姿态核查成品的客观事实一致性、逻辑硬伤与极端边界反例，严格按三级缺陷分类输出。",
       "visible": ["anchor:latest", "evidence:all", "proposals/beat-02/hub-main/OUTPUT.md"],
+      "visible_scopes": ["公开官方文档与只读参考资料（不对应单一本地路径）"],
       "blind": ["作者推演过程与自我辩解", "主控中间规格转述", "同拍其他审计轨提案"]
     },
     {
